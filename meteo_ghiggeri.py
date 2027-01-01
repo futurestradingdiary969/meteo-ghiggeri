@@ -1,0 +1,700 @@
+#!/usr/bin/env python3
+"""
+Agente Meteo Multi-Fonte per Località Ghiggè 55 (Varese Ligure, SP — 785 m)
+Rev. 2 (Anti-Bias Terrazzo):
+- Live: Sainlogic SA6 Plus via Weather Underground PWS API (IVARES55)
+- Modelli: Open-Meteo Multi-Model (ICON-2I, ICON-EU, ECMWF IFS, ECMWF AIFS, ARPEGE, GFS)
+- Calibrazione: SOLO temperatura notturna (22:00-06:00) + verifica binaria pioggia (T > 2.5 °C)
+- Vento/Raffiche: consenso puro modelli ad alta risoluzione (esclusa calibrazione su IVARES55)
+- Output: SQLite storico (auto-pulito oltre 90 gg) + Dashboard HTML pubblica (docs/index.html)
+"""
+
+import json
+import os
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+import requests
+
+# --- CONFIGURAZIONE GHIGGÈ 55 ---
+LAT = 44.386
+LON = 9.510
+ELEVATION_M = 785
+PWS_STATION_ID = "IVARES55"
+WU_API_KEY = os.getenv("WU_API_KEY", "").strip()
+LOCAL_TZ = ZoneInfo("Europe/Rome")
+
+DATA_DIR = Path("data")
+DOCS_DIR = Path("docs")
+DB_PATH = DATA_DIR / "ghiggeri_meteo.db"
+HTML_PATH = DOCS_DIR / "index.html"
+
+MODELS = {
+    "italia_meteo_arpae_icon_2i": "ItaliaMeteo ICON-2I (2 km)",
+    "icon_eu": "DWD ICON-EU (7 km)",
+    "ecmwf_ifs025": "ECMWF IFS (Globale)",
+    "ecmwf_aifs025_single": "ECMWF AIFS (AI)",
+    "meteofrance_arpege_europe": "Météo-France ARPEGE",
+    "gfs_seamless": "NOAA GFS",
+}
+
+# Pesi base (usati in cold-start per temp e sempre per vento/pioggia)
+PRIOR_WEIGHTS = {
+    "italia_meteo_arpae_icon_2i": 0.25,
+    "icon_eu": 0.20,
+    "ecmwf_ifs025": 0.20,
+    "ecmwf_aifs025_single": 0.15,
+    "meteofrance_arpege_europe": 0.12,
+    "gfs_seamless": 0.08,
+}
+
+NIGHT_HOURS_LOCAL = {22, 23, 0, 1, 2, 3, 4, 5}
+EVAL_WINDOW_DAYS = 30
+RETENTION_DAYS = 90
+MIN_LEAD_H = 6
+MAX_LEAD_H = 48
+MIN_NIGHT_SAMPLES = 24
+RAIN_THRESHOLD_MM = 0.4
+SNOW_SAFE_TEMP_C = 2.5
+
+
+def init_db(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS observations (
+            ts_utc TEXT PRIMARY KEY,
+            temp_c REAL,
+            humidity REAL,
+            wind_kmh REAL,
+            gust_kmh REAL,
+            wind_dir REAL,
+            precip_mm REAL,
+            pressure_hpa REAL,
+            qc_status INTEGER
+        );
+
+        CREATE TABLE IF NOT EXISTS forecasts (
+            model TEXT NOT NULL,
+            issued_utc TEXT NOT NULL,
+            target_utc TEXT NOT NULL,
+            lead_hours INTEGER NOT NULL,
+            temp_c REAL,
+            wind_kmh REAL,
+            gust_kmh REAL,
+            precip_mm REAL,
+            PRIMARY KEY (model, issued_utc, target_utc)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_fc_target ON forecasts(target_utc);
+        CREATE INDEX IF NOT EXISTS idx_fc_model_lead ON forecasts(model, lead_hours);
+
+        CREATE TABLE IF NOT EXISTS model_scores (
+            computed_utc TEXT NOT NULL,
+            model TEXT NOT NULL,
+            metric_group TEXT NOT NULL,
+            samples INTEGER NOT NULL,
+            mae REAL,
+            bias REAL,
+            hit_pct REAL,
+            weight REAL NOT NULL,
+            PRIMARY KEY (model, metric_group)
+        );
+        """
+    )
+    conn.commit()
+
+
+def prune_old_forecasts(conn: sqlite3.Connection) -> None:
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=RETENTION_DAYS)).strftime(
+        "%Y-%m-%dT%H:00Z"
+    )
+    conn.execute("DELETE FROM forecasts WHERE target_utc < ?", (cutoff,))
+    conn.commit()
+
+
+def fetch_wu_current() -> dict | None:
+    if not WU_API_KEY:
+        print("[WARN] WU_API_KEY non impostata: salto acquisizione live IVARES55.")
+        return None
+    url = "https://api.weather.com/v2/pws/observations/current"
+    params = {
+        "stationId": PWS_STATION_ID,
+        "format": "json",
+        "units": "m",
+        "numericPrecision": "decimal",
+        "apiKey": WU_API_KEY,
+    }
+    try:
+        r = requests.get(url, params=params, timeout=20)
+        r.raise_for_status()
+        obs_list = r.json().get("observations", [])
+        if not obs_list:
+            return None
+        o = obs_list[0]
+        m = o.get("metric", {})
+        return {
+            "obs_time_local": o.get("obsTimeLocal"),
+            "temp_c": m.get("temp"),
+            "humidity": o.get("humidity"),
+            "wind_kmh": m.get("windSpeed"),
+            "gust_kmh": m.get("windGust"),
+            "precip_rate": m.get("precipRate"),
+            "precip_total": m.get("precipTotal"),
+            "pressure_hpa": m.get("pressure"),
+            "qc_status": o.get("qcStatus", -1),
+        }
+    except Exception as exc:
+        print(f"[ERR] Weather Underground live fallita: {exc}")
+        return None
+
+
+def ingest_wu_hourly_7day(conn: sqlite3.Connection) -> int:
+    if not WU_API_KEY:
+        return 0
+    url = "https://api.weather.com/v2/pws/observations/hourly/7day"
+    params = {
+        "stationId": PWS_STATION_ID,
+        "format": "json",
+        "units": "m",
+        "numericPrecision": "decimal",
+        "apiKey": WU_API_KEY,
+    }
+    try:
+        r = requests.get(url, params=params, timeout=25)
+        r.raise_for_status()
+        obs_list = r.json().get("observations", [])
+    except Exception as exc:
+        print(f"[ERR] Weather Underground 7day hourly fallita: {exc}")
+        return 0
+
+    rows = []
+    prev_day = None
+    prev_total = None
+
+    for o in obs_list:
+        qc = o.get("qcStatus", -1)
+        if qc == 0:
+            continue
+        epoch = o.get("epoch")
+        if not epoch:
+            continue
+        dt_utc = datetime.fromtimestamp(epoch, tz=timezone.utc).replace(
+            minute=0, second=0, microsecond=0
+        )
+        ts_utc = dt_utc.strftime("%Y-%m-%dT%H:00Z")
+        m = o.get("metric", {})
+        temp_c = m.get("tempAvg")
+        if temp_c is not None and not (-35.0 <= temp_c <= 50.0):
+            continue
+
+        day_local = (o.get("obsTimeLocal") or "")[:10]
+        p_tot = m.get("precipTotal")
+        precip_mm = None
+        if p_tot is not None:
+            if prev_day == day_local and prev_total is not None and p_tot >= prev_total:
+                precip_mm = round(p_tot - prev_total, 2)
+            else:
+                precip_mm = round(max(0.0, p_tot), 2)
+            prev_day = day_local
+            prev_total = p_tot
+
+        rows.append(
+            (
+                ts_utc,
+                temp_c,
+                o.get("humidityAvg"),
+                m.get("windspeedAvg"),
+                m.get("windgustHigh"),
+                o.get("winddirAvg"),
+                precip_mm,
+                m.get("pressureMax"),
+                qc,
+            )
+        )
+
+    conn.executemany(
+        """
+        INSERT OR REPLACE INTO observations
+        (ts_utc, temp_c, humidity, wind_kmh, gust_kmh, wind_dir, precip_mm, pressure_hpa, qc_status)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        rows,
+    )
+    conn.commit()
+    return len(rows)
+
+
+def fetch_open_meteo_models(conn: sqlite3.Connection) -> dict:
+    now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
+    issued_utc = now_utc.strftime("%Y-%m-%dT%H:00Z")
+    latest_by_model = {}
+
+    for model_slug in MODELS:
+        url = "https://api.open-meteo.com/v1/forecast"
+        params = {
+            "latitude": LAT,
+            "longitude": LON,
+            "elevation": ELEVATION_M,
+            "hourly": "temperature_2m,precipitation,wind_speed_10m,wind_gusts_10m",
+            "models": model_slug,
+            "forecast_days": 4,
+            "timezone": "GMT",
+            "wind_speed_unit": "kmh",
+        }
+        try:
+            r = requests.get(url, params=params, timeout=25)
+            r.raise_for_status()
+            hourly = r.json().get("hourly", {})
+            times = hourly.get("time", [])
+            temps = hourly.get("temperature_2m", [])
+            precs = hourly.get("precipitation", [])
+            winds = hourly.get("wind_speed_10m", [])
+            gusts = hourly.get("wind_gusts_10m", [])
+        except Exception as exc:
+            print(f"[ERR] Open-Meteo {model_slug} fallito: {exc}")
+            continue
+
+        db_rows = []
+        model_series = {}
+        for i, t_str in enumerate(times):
+            dt_t = datetime.strptime(t_str, "%Y-%m-%dT%H:%M").replace(tzinfo=timezone.utc)
+            lead_h = int((dt_t - now_utc).total_seconds() // 3600)
+            if lead_h < 0:
+                continue
+            target_iso = dt_t.strftime("%Y-%m-%dT%H:00Z")
+            t_val = temps[i] if i < len(temps) else None
+            p_val = precs[i] if i < len(precs) else None
+            w_val = winds[i] if i < len(winds) else None
+            g_val = gusts[i] if i < len(gusts) else None
+
+            if all(v is None for v in (t_val, p_val, w_val, g_val)):
+                continue
+
+            model_series[target_iso] = {
+                "temp_c": t_val,
+                "precip_mm": p_val,
+                "wind_kmh": w_val,
+                "gust_kmh": g_val,
+            }
+            if lead_h <= 72:
+                db_rows.append(
+                    (model_slug, issued_utc, target_iso, lead_h, t_val, w_val, g_val, p_val)
+                )
+
+        if db_rows:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO forecasts
+                (model, issued_utc, target_utc, lead_hours, temp_c, wind_kmh, gust_kmh, precip_mm)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                db_rows,
+            )
+            latest_by_model[model_slug] = model_series
+
+    conn.commit()
+    return latest_by_model
+
+
+def compute_model_scores(conn: sqlite3.Connection) -> dict:
+    """
+    Valuta i modelli sugli ultimi 30 gg (lead 6-48 h):
+    - Temperatura: SOLO ore notturne locali (22:00-06:00) -> pesi dinamici 1/MAE^2
+    - Pioggia: SOLO accuratezza binaria Sì/No (soglia 0.4 mm/h) con T_obs > 2.5 °C
+    """
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=EVAL_WINDOW_DAYS)).strftime(
+        "%Y-%m-%dT%H:00Z"
+    )
+    computed_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    temp_stats = {}
+    rain_stats = {}
+
+    for model_slug in MODELS:
+        cur = conn.execute(
+            """
+            SELECT f.target_utc, f.temp_c, o.temp_c, f.precip_mm, o.precip_mm
+            FROM forecasts f
+            JOIN observations o ON o.ts_utc = f.target_utc
+            WHERE f.model = ?
+              AND f.target_utc >= ?
+              AND f.lead_hours BETWEEN ? AND ?
+            """,
+            (model_slug, cutoff, MIN_LEAD_H, MAX_LEAD_H),
+        )
+        night_diffs = []
+        rain_hits = 0
+        rain_n = 0
+
+        for ts_utc, f_t, o_t, f_p, o_p in cur.fetchall():
+            dt_loc = datetime.strptime(ts_utc, "%Y-%m-%dT%H:00Z").replace(
+                tzinfo=timezone.utc
+            ).astimezone(LOCAL_TZ)
+
+            if f_t is not None and o_t is not None and dt_loc.hour in NIGHT_HOURS_LOCAL:
+                night_diffs.append(f_t - o_t)
+
+            if (
+                f_p is not None
+                and o_p is not None
+                and o_t is not None
+                and o_t > SNOW_SAFE_TEMP_C
+            ):
+                rain_n += 1
+                f_wet = f_p >= RAIN_THRESHOLD_MM
+                o_wet = o_p >= RAIN_THRESHOLD_MM
+                if f_wet == o_wet:
+                    rain_hits += 1
+
+        n_t = len(night_diffs)
+        mae_t = (sum(abs(d) for d in night_diffs) / n_t) if n_t > 0 else None
+        bias_t = (sum(night_diffs) / n_t) if n_t > 0 else 0.0
+        temp_stats[model_slug] = {"samples": n_t, "mae": mae_t, "bias": bias_t}
+
+        hit_pct = round(100.0 * rain_hits / rain_n, 1) if rain_n > 0 else None
+        rain_stats[model_slug] = {"samples": rain_n, "hit_pct": hit_pct}
+
+    # Pesi dinamici su temperatura notturna (fallback ai pesi prior in cold-start)
+    calibrated = [
+        m for m, s in temp_stats.items()
+        if s["samples"] >= MIN_NIGHT_SAMPLES and s["mae"] is not None
+    ]
+    if len(calibrated) >= 2:
+        inv_sq = {m: 1.0 / (max(temp_stats[m]["mae"], 0.35) ** 2) for m in calibrated}
+        tot = sum(inv_sq.values())
+        for m in MODELS:
+            temp_stats[m]["weight"] = round((inv_sq[m] / tot) if m in inv_sq else 0.0, 4)
+    else:
+        for m in MODELS:
+            temp_stats[m]["weight"] = PRIOR_WEIGHTS[m]
+
+    for m in MODELS:
+        st_t = temp_stats[m]
+        st_r = rain_stats[m]
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO model_scores
+            (computed_utc, model, metric_group, samples, mae, bias, hit_pct, weight)
+            VALUES (?, ?, 'temp_night', ?, ?, ?, NULL, ?)
+            """,
+            (computed_utc, m, st_t["samples"], st_t["mae"], st_t["bias"], st_t["weight"]),
+        )
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO model_scores
+            (computed_utc, model, metric_group, samples, mae, bias, hit_pct, weight)
+            VALUES (?, ?, 'precip_binary', ?, NULL, NULL, ?, ?)
+            """,
+            (computed_utc, m, st_r["samples"], st_r["hit_pct"], PRIOR_WEIGHTS[m]),
+        )
+
+    conn.commit()
+    return {"temp_night": temp_stats, "precip_binary": rain_stats}
+
+
+def build_consensus(latest_by_model: dict, scores: dict, horizon_hours: int = 72) -> list[dict]:
+    all_ts = sorted({ts for series in latest_by_model.values() for ts in series})[:horizon_hours]
+    consensus = []
+
+    for ts in all_ts:
+        dt_local = datetime.strptime(ts, "%Y-%m-%dT%H:00Z").replace(
+            tzinfo=timezone.utc
+        ).astimezone(LOCAL_TZ)
+        entry = {
+            "ts_utc": ts,
+            "label_local": dt_local.strftime("%d/%m %H:%M"),
+            "models": {},
+        }
+        for var in ("temp_c", "wind_kmh", "gust_kmh", "precip_mm"):
+            num, den = 0.0, 0.0
+            vals = []
+            for m, series in latest_by_model.items():
+                val = series.get(ts, {}).get(var)
+                if val is None:
+                    continue
+                entry["models"].setdefault(m, {})[var] = round(val, 1)
+                if var == "temp_c":
+                    w = scores["temp_night"].get(m, {}).get("weight", PRIOR_WEIGHTS[m])
+                    w = w if w > 0 else 0.02
+                else:
+                    w = PRIOR_WEIGHTS[m]
+                num += w * val
+                den += w
+                vals.append(val)
+
+            entry[var] = round(num / den, 1) if den > 0 else None
+            entry[f"{var}_spread"] = (
+                round(max(vals) - min(vals), 1) if len(vals) >= 2 else 0.0
+            )
+        consensus.append(entry)
+    return consensus
+
+
+def compute_alerts(consensus: list[dict], live: dict | None) -> list[dict]:
+    alerts = []
+    next_48 = consensus[:48]
+    temps = [h["temp_c"] for h in next_48 if h["temp_c"] is not None]
+    gusts = [h["gust_kmh"] for h in next_48 if h["gust_kmh"] is not None]
+    precs = [h["precip_mm"] for h in next_48 if h["precip_mm"] is not None]
+    t_spreads = [h["temp_c_spread"] for h in next_48 if h.get("temp_c_spread") is not None]
+
+    if temps:
+        t_min = min(temps)
+        if t_min <= 0.0:
+            alerts.append({"level": "danger", "text": f"Rischio gelo nelle prossime 48 h (min consenso {t_min:.1f} °C)."})
+        elif t_min <= 5.0:
+            alerts.append({"level": "warn", "text": f"Fascia sbrinamento split 0–5 °C attiva nelle prossime 48 h (min {t_min:.1f} °C)."})
+    if gusts:
+        g_max = max(gusts)
+        if g_max >= 55.0:
+            alerts.append({"level": "danger", "text": f"Raffiche forti previste fino a {g_max:.0f} km/h: evitare lavori in quota/tetto."})
+        elif g_max >= 35.0:
+            alerts.append({"level": "warn", "text": f"Vento sostenuto previsto (raffiche fino a {g_max:.0f} km/h)."})
+    if precs:
+        p_sum = sum(precs)
+        p_max = max(precs)
+        if p_sum >= 30.0 or p_max >= 10.0:
+            alerts.append({"level": "danger", "text": f"Piogge intense prossime 48 h: cumulato {p_sum:.1f} mm (picco {p_max:.1f} mm/h). Verificare AllertaLiguria Zona C."})
+        elif p_sum >= 5.0:
+            alerts.append({"level": "info", "text": f"Precipitazioni previste nelle prossime 48 h: ~{p_sum:.1f} mm totali."})
+    if t_spreads and max(t_spreads) >= 5.0:
+        alerts.append({"level": "info", "text": f"Elevata incertezza tra i 6 modelli nelle prossime 48 h (divario massimo temperatura: {max(t_spreads):.1f} °C)."})
+
+    # Sensor Health Check su IVARES55
+    if live and consensus:
+        now_models = consensus[0]["models"]
+        m_temps = [v["temp_c"] for v in now_models.values() if v.get("temp_c") is not None]
+        m_precs = [v["precip_mm"] for v in now_models.values() if v.get("precip_mm") is not None]
+        if live.get("temp_c") is not None and m_temps:
+            if live["temp_c"] > max(m_temps) + 3.5:
+                diff = live["temp_c"] - max(m_temps)
+                alerts.append({"level": "warn", "text": f"Health Check IVARES55: +{diff:.1f} °C oltre il modello più caldo (probabile irraggiamento solare sul terrazzo; escluso dalla calibrazione)."})
+        if live.get("precip_rate") == 0 and sum(1 for p in m_precs if p >= 1.5) >= 4:
+            alerts.append({"level": "warn", "text": "Health Check IVARES55: 0 mm/h rilevati mentre i modelli indicano pioggia (verificare neve non fusa o pluviometro ostruito)."})
+
+    if not alerts:
+        alerts.append({"level": "ok", "text": "Nessuna criticità meteo rilevata nelle prossime 48 h."})
+    return alerts
+
+
+HTML_TEMPLATE = """<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Meteo Ghiggeri (785 m) — Multi-Modello + IVARES55</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --text:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --danger:#ef4444; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); line-height:1.45; }
+  .wrap { max-width:1100px; margin:0 auto; padding:16px; }
+  header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:8px; margin-bottom:16px; border-bottom:1px solid #334155; padding-bottom:12px; }
+  h1 { margin:0; font-size:1.35rem; }
+  h2 { font-size:1rem; margin:0 0 8px; }
+  .sub { color:var(--muted); font-size:0.86rem; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(155px,1fr)); gap:12px; margin-bottom:16px; }
+  .card { background:var(--card); border-radius:12px; padding:14px; border:1px solid #334155; }
+  .kpi-label { color:var(--muted); font-size:0.78rem; text-transform:uppercase; letter-spacing:.04em; }
+  .kpi-val { font-size:1.5rem; font-weight:700; margin-top:4px; }
+  .alert { padding:10px 14px; border-radius:10px; margin-bottom:8px; font-size:0.9rem; border-left:4px solid; background:#1e293b; }
+  .alert.ok { border-color:var(--ok); } .alert.info { border-color:var(--accent); } .alert.warn { border-color:var(--warn); } .alert.danger { border-color:var(--danger); }
+  .chart-box { background:var(--card); border-radius:12px; padding:14px; border:1px solid #334155; margin-bottom:16px; }
+  canvas { width:100% !important; max-height:280px; }
+  table { width:100%; border-collapse:collapse; font-size:0.86rem; }
+  th, td { padding:8px 10px; text-align:left; border-bottom:1px solid #334155; }
+  th { color:var(--muted); font-weight:600; }
+  .table-wrap { overflow-x:auto; }
+  a { color:var(--accent); text-decoration:none; }
+  .note { color:var(--muted); font-size:0.8rem; margin-top:8px; }
+  footer { margin-top:20px; color:var(--muted); font-size:0.78rem; text-align:center; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Meteo Ghiggeri — 785 m s.l.m.</h1>
+      <div class="sub">
+        Ghiggè 55 (44.386, 9.510) ·
+        <a href="https://www.wunderground.com/dashboard/pws/IVARES55" target="_blank">IVARES55</a> ·
+        <a href="https://allertaliguria.regione.liguria.it/" target="_blank">AllertaLiguria (Zona C)</a> ·
+        <a href="https://omirl.regione.liguria.it/" target="_blank">OMIRL Sensori Pro</a>
+      </div>
+    </div>
+    <div class="sub" id="updatedAt"></div>
+  </header>
+
+  <section id="alertsBox"></section>
+
+  <h2 style="margin-top:14px;">Rilevazione Live — Sainlogic SA6 Plus (Terrazzo P1, IVARES55)</h2>
+  <section class="grid" id="liveKpis"></section>
+
+  <section class="chart-box">
+    <h2>Temperatura 72 h (°C) — Consenso Calibrato (Notte) vs 6 Modelli</h2>
+    <canvas id="tempChart"></canvas>
+  </section>
+
+  <section class="chart-box">
+    <h2>Precipitazioni (mm/h) &amp; Vento / Raffiche Sinottiche (km/h) — Consenso Modelli 72 h</h2>
+    <canvas id="windRainChart"></canvas>
+    <div class="note">Vento e raffiche derivano esclusivamente dal consenso dei modelli ad alta risoluzione (non calibrati sul palo sotto colmo).</div>
+  </section>
+
+  <section class="card">
+    <h2>Affidabilità Storica Modelli vs IVARES55 (ultimi 30 gg, lead 6–48 h)</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Modello</th><th>Ore Notturne (22–06)</th><th>MAE Notte (°C)</th><th>Bias Notte</th><th>Peso Temp</th><th>Pioggia Sì/No (T&gt;2.5°C)</th></tr>
+        </thead>
+        <tbody id="scoreBody"></tbody>
+      </table>
+    </div>
+    <div class="note">Calibrazione automatica attiva dopo 24 ore notturne verificate (~3–4 notti). Bias diurno escluso per evitare distorsioni da irraggiamento sul terrazzo.</div>
+  </section>
+
+  <footer>Aggiornamento automatico ogni 2 h · Dati: Open-Meteo Multi-Model &amp; Weather Underground PWS (IVARES55)</footer>
+</div>
+
+<script>
+const DATA = __DATA_JSON__;
+document.getElementById("updatedAt").textContent = "Aggiornato: " + DATA.generated_local;
+
+const alertsBox = document.getElementById("alertsBox");
+DATA.alerts.forEach(a => {
+  const div = document.createElement("div");
+  div.className = "alert " + a.level;
+  div.textContent = a.text;
+  alertsBox.appendChild(div);
+});
+
+const live = DATA.live;
+const kpis = live ? [
+  ["Temperatura", live.temp_c != null ? live.temp_c.toFixed(1) + " °C" : "n/d"],
+  ["Umidità", live.humidity != null ? live.humidity + " %" : "n/d"],
+  ["Vento / Raffiche (cortile)", (live.wind_kmh ?? "n/d") + " / " + (live.gust_kmh ?? "n/d") + " km/h"],
+  ["Pioggia Oggi", live.precip_total != null ? live.precip_total.toFixed(1) + " mm" : "n/d"],
+  ["Pressione", live.pressure_hpa != null ? live.pressure_hpa.toFixed(1) + " hPa" : "n/d"],
+] : [["Stazione IVARES55", "API Key assente o offline"]];
+
+const kpiEl = document.getElementById("liveKpis");
+kpis.forEach(([label, val]) => {
+  kpiEl.innerHTML += `<div class="card"><div class="kpi-label">${label}</div><div class="kpi-val">${val}</div></div>`;
+});
+
+const labels = DATA.consensus.map(h => h.label_local);
+const colors = ["#94a3b8", "#a78bfa", "#34d399", "#fbbf24", "#f472b6", "#60a5fa"];
+const modelKeys = Object.keys(DATA.model_names);
+
+const tempDatasets = [
+  {
+    label: "Consenso Ghiggeri",
+    data: DATA.consensus.map(h => h.temp_c),
+    borderColor: "#38bdf8",
+    backgroundColor: "#38bdf8",
+    borderWidth: 3,
+    pointRadius: 0,
+    tension: 0.25
+  },
+  ...modelKeys.map((k, idx) => ({
+    label: DATA.model_names[k],
+    data: DATA.consensus.map(h => h.models[k] ? h.models[k].temp_c : null),
+    borderColor: colors[idx % colors.length],
+    borderWidth: 1,
+    borderDash: [4, 4],
+    pointRadius: 0,
+    tension: 0.25
+  }))
+];
+
+new Chart(document.getElementById("tempChart"), {
+  type: "line",
+  data: { labels, datasets: tempDatasets },
+  options: {
+    responsive: true,
+    interaction: { mode: "index", intersect: false },
+    plugins: { legend: { labels: { color: "#cbd5e1", boxWidth: 12 } } },
+    scales: {
+      x: { ticks: { color: "#94a3b8", maxTicksLimit: 12 }, grid: { color: "#1e293b" } },
+      y: { ticks: { color: "#94a3b8" }, grid: { color: "#334155" } }
+    }
+  }
+});
+
+new Chart(document.getElementById("windRainChart"), {
+  data: {
+    labels,
+    datasets: [
+      { type: "bar", label: "Pioggia (mm/h)", data: DATA.consensus.map(h => h.precip_mm), backgroundColor: "rgba(56,189,248,0.55)", yAxisID: "yRain" },
+      { type: "line", label: "Raffiche (km/h)", data: DATA.consensus.map(h => h.gust_kmh), borderColor: "#ef4444", borderWidth: 2, pointRadius: 0, yAxisID: "yWind" },
+      { type: "line", label: "Vento Medio (km/h)", data: DATA.consensus.map(h => h.wind_kmh), borderColor: "#f59e0b", borderWidth: 1.5, pointRadius: 0, yAxisID: "yWind" }
+    ]
+  },
+  options: {
+    responsive: true,
+    interaction: { mode: "index", intersect: false },
+    plugins: { legend: { labels: { color: "#cbd5e1", boxWidth: 12 } } },
+    scales: {
+      x: { ticks: { color: "#94a3b8", maxTicksLimit: 12 }, grid: { color: "#1e293b" } },
+      yWind: { position: "left", title: { display: true, text: "km/h", color: "#94a3b8" }, ticks: { color: "#94a3b8" }, grid: { color: "#334155" } },
+      yRain: { position: "right", min: 0, title: { display: true, text: "mm/h", color: "#38bdf8" }, ticks: { color: "#38bdf8" }, grid: { drawOnChartArea: false } }
+    }
+  }
+});
+
+const tbody = document.getElementById("scoreBody");
+modelKeys.sort((a, b) => (DATA.scores.temp_night[b]?.weight ?? 0) - (DATA.scores.temp_night[a]?.weight ?? 0)).forEach(k => {
+  const stT = DATA.scores.temp_night[k] || {};
+  const stR = DATA.scores.precip_binary[k] || {};
+  const n = stT.samples || 0;
+  const status = n < 24 ? `${n}/24 (calibr.)` : `${n}`;
+  const rainTxt = stR.hit_pct != null ? `${stR.hit_pct}% (${stR.samples} h)` : "—";
+  tbody.innerHTML += `<tr>
+    <td><strong>${DATA.model_names[k]}</strong></td>
+    <td>${status}</td>
+    <td>${stT.mae != null ? stT.mae.toFixed(2) : "—"}</td>
+    <td>${stT.mae != null ? (stT.bias >= 0 ? "+" : "") + stT.bias.toFixed(2) + " °C" : "—"}</td>
+    <td>${((stT.weight || 0) * 100).toFixed(1)}%</td>
+    <td>${rainTxt}</td>
+  </tr>`;
+});
+</script>
+</body>
+</html>
+"""
+
+
+def main() -> None:
+    DATA_DIR.mkdir(exist_ok=True)
+    DOCS_DIR.mkdir(exist_ok=True)
+
+    conn = sqlite3.connect(DB_PATH)
+    init_db(conn)
+    prune_old_forecasts(conn)
+
+    live = fetch_wu_current()
+    n_obs = ingest_wu_hourly_7day(conn)
+    latest_models = fetch_open_meteo_models(conn)
+    scores = compute_model_scores(conn)
+    consensus = build_consensus(latest_models, scores, horizon_hours=72)
+    alerts = compute_alerts(consensus, live)
+
+    payload = {
+        "generated_local": datetime.now(LOCAL_TZ).strftime("%d/%m/%Y %H:%M %Z"),
+        "live": live,
+        "obs_ingested": n_obs,
+        "model_names": MODELS,
+        "scores": scores,
+        "consensus": consensus,
+        "alerts": alerts,
+    }
+
+    html_out = HTML_TEMPLATE.replace("__DATA_JSON__", json.dumps(payload, ensure_ascii=False))
+    HTML_PATH.write_text(html_out, encoding="utf-8")
+    conn.close()
+    print(f"[OK] Modelli: {len(latest_models)} | Ore PWS: {n_obs} | Output: {HTML_PATH}")
+
+
+if __name__ == "__main__":
+    main()
