@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
 """
 Agente Meteo Multi-Fonte per Località Ghiggè 55 (Varese Ligure, SP — 785 m)
-Rev. 3.1:
-- Fix pioggia Sainlogic SA6 Plus (precipTotal = cumulato mobile 24 h senza reset a mezzanotte)
-- Etichetta Live aggiornata a "Pioggia 24 h (rolling)"
-- Alert operativi estesi a 72 ore con giorno/ora di minimo termico e picchi
-- Archivio storico permanente su SQLite (daily_archive + observations senza scadenza)
-- Sezione Archivio Storico navigabile in HTML (filtro mese, grafico storico, tabella)
-- Esportazione automatica CSV scaricabili (docs/storico_giornaliero.csv e docs/storico_orario.csv)
-- Calibrazione Anti-Bias Terrazzo (solo T notturna 22-06 + pioggia binaria T > 2.5 °C)
+Rev. 3.2 (Resilienza Open-Meteo + Fallback SQLite):
+- Pausa (1.5 s) e retry con backoff su Open-Meteo (previene HTTP 429 su IP condivisi GitHub Actions)
+- Fallback automatico all'ultimo run valido salvato in SQLite se uno o più modelli falliscono
+- Eliminato falso banner verde "Nessuna criticità" in caso di assenza previsioni
+- Fix pioggia Sainlogic SA6 Plus (precipTotal = cumulato mobile 24 h)
+- Alert operativi 72 h + Archivio storico permanente SQLite + CSV scaricabili
 """
 
 import csv
 import json
 import os
 import sqlite3
+import time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -57,11 +56,14 @@ PRIOR_WEIGHTS = {
 NIGHT_HOURS_LOCAL = {22, 23, 0, 1, 2, 3, 4, 5}
 EVAL_WINDOW_DAYS = 30
 FORECAST_RETENTION_DAYS = 90
+FALLBACK_MAX_AGE_HOURS = 18
 MIN_LEAD_H = 6
 MAX_LEAD_H = 48
 MIN_NIGHT_SAMPLES = 24
 RAIN_THRESHOLD_MM = 0.4
 SNOW_SAFE_TEMP_C = 2.5
+
+HTTP_HEADERS = {"User-Agent": "meteo-ghiggeri/3.2 (non-commercial personal weather dashboard)"}
 
 
 def init_db(conn: sqlite3.Connection) -> None:
@@ -125,7 +127,6 @@ def init_db(conn: sqlite3.Connection) -> None:
 
 
 def prune_old_forecasts(conn: sqlite3.Connection) -> None:
-    """Pulisce solo i vecchi run previsionali (>90 gg). observations e daily_archive restano per sempre."""
     cutoff = (datetime.now(timezone.utc) - timedelta(days=FORECAST_RETENTION_DAYS)).strftime(
         "%Y-%m-%dT%H:00Z"
     )
@@ -146,7 +147,7 @@ def fetch_wu_current() -> dict | None:
         "apiKey": WU_API_KEY,
     }
     try:
-        r = requests.get(url, params=params, timeout=20)
+        r = requests.get(url, params=params, headers=HTTP_HEADERS, timeout=20)
         r.raise_for_status()
         obs_list = r.json().get("observations", [])
         if not obs_list:
@@ -181,7 +182,7 @@ def ingest_wu_hourly_7day(conn: sqlite3.Connection) -> int:
         "apiKey": WU_API_KEY,
     }
     try:
-        r = requests.get(url, params=params, timeout=25)
+        r = requests.get(url, params=params, headers=HTTP_HEADERS, timeout=25)
         r.raise_for_status()
         obs_list = r.json().get("observations", [])
     except Exception as exc:
@@ -212,8 +213,6 @@ def ingest_wu_hourly_7day(conn: sqlite3.Connection) -> int:
         precip_mm = None
         if p_tot is not None:
             if prev_total is not None:
-                # Sainlogic invia in precipTotal il cumulato mobile 24 h (senza reset a mezzanotte):
-                # solo gli incrementi positivi rappresentano nuova pioggia caduta nell'ora.
                 precip_mm = round(max(0.0, p_tot - prev_total), 2)
             elif p_tot == 0:
                 precip_mm = 0.0
@@ -255,7 +254,6 @@ def ingest_wu_hourly_7day(conn: sqlite3.Connection) -> int:
 
 
 def update_daily_archive(conn: sqlite3.Connection) -> list[dict]:
-    """Aggrega tutte le osservazioni orarie di IVARES55 per giorno locale in daily_archive."""
     cur = conn.execute(
         """
         SELECT ts_utc, temp_c, humidity, wind_kmh, gust_kmh, precip_mm, pressure_hpa
@@ -323,7 +321,6 @@ def update_daily_archive(conn: sqlite3.Connection) -> list[dict]:
 
 
 def export_csv_archives(conn: sqlite3.Connection, daily_history: list[dict]) -> None:
-    """Esporta gli archivi giornaliero e orario in CSV scaricabili nella cartella docs/."""
     with DAILY_CSV_PATH.open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(
@@ -388,12 +385,58 @@ def export_csv_archives(conn: sqlite3.Connection, daily_history: list[dict]) -> 
             w.writerow([r[0], dt_loc.strftime("%Y-%m-%d %H:%M"), *r[1:]])
 
 
-def fetch_open_meteo_models(conn: sqlite3.Connection) -> dict:
+def load_cached_model_from_db(
+    conn: sqlite3.Connection, model_slug: str, now_utc: datetime
+) -> tuple[dict, str | None]:
+    """Carica da SQLite l'ultimo run valido per un modello se Open-Meteo fallisce."""
+    min_issued = (now_utc - timedelta(hours=FALLBACK_MAX_AGE_HOURS)).strftime("%Y-%m-%dT%H:00Z")
+    now_iso = now_utc.strftime("%Y-%m-%dT%H:00Z")
+    row = conn.execute(
+        """
+        SELECT MAX(issued_utc) FROM forecasts
+        WHERE model = ? AND issued_utc >= ?
+        """,
+        (model_slug, min_issued),
+    ).fetchone()
+    last_issued = row[0] if row and row[0] else None
+    if not last_issued:
+        return {}, None
+
+    cur = conn.execute(
+        """
+        SELECT target_utc, temp_c, precip_mm, wind_kmh, gust_kmh
+        FROM forecasts
+        WHERE model = ? AND issued_utc = ? AND target_utc >= ?
+        ORDER BY target_utc ASC
+        """,
+        (model_slug, last_issued, now_iso),
+    )
+    series = {}
+    for ts, t_v, p_v, w_v, g_v in cur.fetchall():
+        series[ts] = {
+            "temp_c": t_v,
+            "precip_mm": p_v,
+            "wind_kmh": w_v,
+            "gust_kmh": g_v,
+        }
+    return series, last_issued
+
+
+def fetch_open_meteo_models(conn: sqlite3.Connection) -> tuple[dict, dict]:
+    """
+    Scarica i 6 modelli con pausa e retry/backoff (anti-429).
+    Se un modello fallisce, usa automaticamente l'ultimo run valido in SQLite.
+    """
     now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
     issued_utc = now_utc.strftime("%Y-%m-%dT%H:00Z")
     latest_by_model = {}
+    meta = {"live_models": [], "cached_models": {}, "missing_models": []}
 
-    for model_slug in MODELS:
+    model_list = list(MODELS.keys())
+    for idx, model_slug in enumerate(model_list):
+        if idx > 0:
+            time.sleep(1.5)
+
         url = "https://api.open-meteo.com/v1/forecast"
         params = {
             "latitude": LAT,
@@ -405,18 +448,43 @@ def fetch_open_meteo_models(conn: sqlite3.Connection) -> dict:
             "timezone": "GMT",
             "wind_speed_unit": "kmh",
         }
-        try:
-            r = requests.get(url, params=params, timeout=25)
-            r.raise_for_status()
-            hourly = r.json().get("hourly", {})
-            times = hourly.get("time", [])
-            temps = hourly.get("temperature_2m", [])
-            precs = hourly.get("precipitation", [])
-            winds = hourly.get("wind_speed_10m", [])
-            gusts = hourly.get("wind_gusts_10m", [])
-        except Exception as exc:
-            print(f"[ERR] Open-Meteo {model_slug} fallito: {exc}")
+        payload = None
+        last_err = None
+        for attempt in range(3):
+            try:
+                r = requests.get(url, params=params, headers=HTTP_HEADERS, timeout=25)
+                if r.status_code in (429, 500, 502, 503, 504):
+                    last_err = f"HTTP {r.status_code}: {r.text[:160]}"
+                    wait_s = 2.5 * (attempt + 1)
+                    print(f"[WARN] Open-Meteo {model_slug} tentativo {attempt + 1}/3 -> {last_err}; attendo {wait_s}s")
+                    time.sleep(wait_s)
+                    continue
+                r.raise_for_status()
+                payload = r.json()
+                break
+            except Exception as exc:
+                last_err = str(exc)
+                wait_s = 2.5 * (attempt + 1)
+                print(f"[WARN] Open-Meteo {model_slug} tentativo {attempt + 1}/3 -> {last_err}; attendo {wait_s}s")
+                time.sleep(wait_s)
+
+        if payload is None:
+            print(f"[ERR] Open-Meteo {model_slug} fallito dopo 3 tentativi ({last_err}). Tento fallback SQLite.")
+            cached_series, cached_issued = load_cached_model_from_db(conn, model_slug, now_utc)
+            if cached_series:
+                latest_by_model[model_slug] = cached_series
+                meta["cached_models"][model_slug] = cached_issued
+                print(f"[INFO] Fallback attivo per {model_slug} (run emesso {cached_issued}).")
+            else:
+                meta["missing_models"].append(model_slug)
             continue
+
+        hourly = payload.get("hourly", {})
+        times = hourly.get("time", [])
+        temps = hourly.get("temperature_2m", [])
+        precs = hourly.get("precipitation", [])
+        winds = hourly.get("wind_speed_10m", [])
+        gusts = hourly.get("wind_gusts_10m", [])
 
         db_rows = []
         model_series = {}
@@ -455,9 +523,17 @@ def fetch_open_meteo_models(conn: sqlite3.Connection) -> dict:
                 db_rows,
             )
             latest_by_model[model_slug] = model_series
+            meta["live_models"].append(model_slug)
+        else:
+            cached_series, cached_issued = load_cached_model_from_db(conn, model_slug, now_utc)
+            if cached_series:
+                latest_by_model[model_slug] = cached_series
+                meta["cached_models"][model_slug] = cached_issued
+            else:
+                meta["missing_models"].append(model_slug)
 
     conn.commit()
-    return latest_by_model
+    return latest_by_model, meta
 
 
 def compute_model_scores(conn: sqlite3.Connection) -> dict:
@@ -585,9 +661,34 @@ def build_consensus(latest_by_model: dict, scores: dict, horizon_hours: int = 72
     return consensus
 
 
-def compute_alerts(consensus: list[dict], live: dict | None) -> list[dict]:
-    """Alert operativi su tutto l'orizzonte di 72 ore + Sensor Health Check IVARES55."""
+def compute_alerts(consensus: list[dict], live: dict | None, forecast_meta: dict) -> list[dict]:
+    """Alert operativi 72 h + segnalazione esplicita di fallback/indisponibilità Open-Meteo."""
     alerts = []
+
+    cached = forecast_meta.get("cached_models", {})
+    missing = forecast_meta.get("missing_models", [])
+    if not consensus:
+        alerts.append({
+            "level": "danger",
+            "text": "Previsioni Open-Meteo non disponibili in questo aggiornamento (rate-limit/errore di rete e nessun fallback recente in archivio). Verificare AllertaLiguria Zona C.",
+        })
+        return alerts
+
+    if cached or missing:
+        n_fb = len(cached)
+        n_miss = len(missing)
+        oldest_iso = min(cached.values()) if cached else None
+        extra = ""
+        if oldest_iso:
+            dt_old = datetime.strptime(oldest_iso, "%Y-%m-%dT%H:00Z").replace(
+                tzinfo=timezone.utc
+            ).astimezone(LOCAL_TZ)
+            extra = f" (run archivio del {dt_old.strftime('%d/%m %H:%M')})"
+        alerts.append({
+            "level": "warn",
+            "text": f"Aggiornamento Open-Meteo parziale: {n_fb} modelli da cache SQLite{extra}, {n_miss} non disponibili; grafici e alert restano validi.",
+        })
+
     next_72 = consensus[:72]
     temp_pts = [(h["temp_c"], h["label_local"]) for h in next_72 if h["temp_c"] is not None]
     gust_pts = [(h["gust_kmh"], h["label_local"]) for h in next_72 if h["gust_kmh"] is not None]
@@ -939,16 +1040,17 @@ def main() -> None:
     daily_history = update_daily_archive(conn)
     export_csv_archives(conn, daily_history)
 
-    latest_models = fetch_open_meteo_models(conn)
+    latest_models, forecast_meta = fetch_open_meteo_models(conn)
     scores = compute_model_scores(conn)
     consensus = build_consensus(latest_models, scores, horizon_hours=72)
-    alerts = compute_alerts(consensus, live)
+    alerts = compute_alerts(consensus, live, forecast_meta)
 
     payload = {
         "generated_local": datetime.now(LOCAL_TZ).strftime("%d/%m/%Y %H:%M %Z"),
         "live": live,
         "obs_ingested": n_obs,
         "model_names": MODELS,
+        "forecast_meta": forecast_meta,
         "scores": scores,
         "consensus": consensus,
         "alerts": alerts,
@@ -958,7 +1060,12 @@ def main() -> None:
     html_out = HTML_TEMPLATE.replace("__DATA_JSON__", json.dumps(payload, ensure_ascii=False))
     HTML_PATH.write_text(html_out, encoding="utf-8")
     conn.close()
-    print(f"[OK] Modelli: {len(latest_models)} | Ore PWS: {n_obs} | Giorni archivio: {len(daily_history)}")
+    print(
+        f"[OK] Modelli live: {len(forecast_meta['live_models'])} | "
+        f"Fallback SQLite: {len(forecast_meta['cached_models'])} | "
+        f"Mancanti: {len(forecast_meta['missing_models'])} | "
+        f"Ore PWS: {n_obs} | Giorni archivio: {len(daily_history)}"
+    )
 
 
 if __name__ == "__main__":
