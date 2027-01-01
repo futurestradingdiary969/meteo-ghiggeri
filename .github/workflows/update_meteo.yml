@@ -25,6 +25,6 @@ jobs:
         run: |
           git config user.name "ghiggeri-meteo-bot"
           git config user.email "bot@users.noreply.github.com"
-          git add data/ghiggeri_meteo.db docs/index.html
+          git add data/ghiggeri_meteo.db docs/
           git diff --cached --quiet || git commit -m "Aggiornamento meteo automatico"
           git push
