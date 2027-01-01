@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """
 Agente Meteo Multi-Fonte per Località Ghiggè 55 (Varese Ligure, SP — 785 m)
-Rev. 3:
+Rev. 3.1:
+- Fix pioggia Sainlogic SA6 Plus (precipTotal = cumulato mobile 24 h senza reset a mezzanotte)
+- Etichetta Live aggiornata a "Pioggia 24 h (rolling)"
 - Alert operativi estesi a 72 ore con giorno/ora di minimo termico e picchi
 - Archivio storico permanente su SQLite (daily_archive + observations senza scadenza)
 - Sezione Archivio Storico navigabile in HTML (filtro mese, grafico storico, tabella)
@@ -188,7 +190,6 @@ def ingest_wu_hourly_7day(conn: sqlite3.Connection) -> int:
 
     obs_list.sort(key=lambda x: x.get("epoch") or 0)
     rows = []
-    prev_day = None
     prev_total = None
 
     for o in obs_list:
@@ -207,15 +208,15 @@ def ingest_wu_hourly_7day(conn: sqlite3.Connection) -> int:
         if temp_c is not None and not (-35.0 <= temp_c <= 50.0):
             continue
 
-        day_local = (o.get("obsTimeLocal") or "")[:10]
         p_tot = m.get("precipTotal")
         precip_mm = None
         if p_tot is not None:
-            if prev_day == day_local and prev_total is not None and p_tot >= prev_total:
-                precip_mm = round(p_tot - prev_total, 2)
-            else:
-                precip_mm = round(max(0.0, p_tot), 2)
-            prev_day = day_local
+            if prev_total is not None:
+                # Sainlogic invia in precipTotal il cumulato mobile 24 h (senza reset a mezzanotte):
+                # solo gli incrementi positivi rappresentano nuova pioggia caduta nell'ora.
+                precip_mm = round(max(0.0, p_tot - prev_total), 2)
+            elif p_tot == 0:
+                precip_mm = 0.0
             prev_total = p_tot
 
         rows.append(
@@ -234,9 +235,18 @@ def ingest_wu_hourly_7day(conn: sqlite3.Connection) -> int:
 
     conn.executemany(
         """
-        INSERT OR REPLACE INTO observations
+        INSERT INTO observations
         (ts_utc, temp_c, humidity, wind_kmh, gust_kmh, wind_dir, precip_mm, pressure_hpa, qc_status)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(ts_utc) DO UPDATE SET
+            temp_c = excluded.temp_c,
+            humidity = excluded.humidity,
+            wind_kmh = excluded.wind_kmh,
+            gust_kmh = excluded.gust_kmh,
+            wind_dir = excluded.wind_dir,
+            precip_mm = COALESCE(excluded.precip_mm, observations.precip_mm),
+            pressure_hpa = excluded.pressure_hpa,
+            qc_status = excluded.qc_status
         """,
         rows,
     )
@@ -753,7 +763,7 @@ const kpis = live ? [
   ["Temperatura", live.temp_c != null ? live.temp_c.toFixed(1) + " °C" : "n/d"],
   ["Umidità", live.humidity != null ? live.humidity + " %" : "n/d"],
   ["Vento / Raffiche (cortile)", (live.wind_kmh ?? "n/d") + " / " + (live.gust_kmh ?? "n/d") + " km/h"],
-  ["Pioggia Oggi", live.precip_total != null ? live.precip_total.toFixed(1) + " mm" : "n/d"],
+  ["Pioggia 24 h (rolling)", live.precip_total != null ? live.precip_total.toFixed(1) + " mm" : "n/d"],
   ["Pressione", live.pressure_hpa != null ? live.pressure_hpa.toFixed(1) + " hPa" : "n/d"],
 ] : [["Stazione IVARES55", "API Key assente o offline"]];
 
