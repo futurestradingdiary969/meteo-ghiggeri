@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Meteo Ghiggeri (Ghiggè 55, 785 m) — v3.4 Mobile + Fullscreen + Raffiche + Fallback."""
+"""Meteo Ghiggeri (Varese Ligure, SP, 785 m) — v3.5 Pubblico + Mobile + Fullscreen + Raffiche + Fallback."""
 import csv, json, os, sqlite3, time
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -23,7 +23,7 @@ MODELS = {
 }
 W0 = {"italia_meteo_arpae_icon_2i": .25, "icon_eu": .20, "ecmwf_ifs025": .20, "ecmwf_aifs025_single": .15, "meteofrance_arpege_europe": .12, "gfs_seamless": .08}
 NIGHT = {22, 23, 0, 1, 2, 3, 4, 5}
-HDR = {"User-Agent": "meteo-ghiggeri/3.4 (non-commercial personal weather dashboard)"}
+HDR = {"User-Agent": "meteo-ghiggeri/3.5 (non-commercial personal weather dashboard)"}
 ISO = "%Y-%m-%dT%H:00Z"
 
 def r1(v): return round(v, 1) if v is not None else None
@@ -164,7 +164,7 @@ def update_archive(c):
 def export_csv(c, hist):
     keys = ["day_local","hours_count","temp_min","temp_max","temp_avg","temp_night_min","humidity_avg","precip_sum_mm","wind_avg_kmh","gust_max_kmh","synoptic_gust_max_kmh","pressure_avg_hpa"]
     with D_CSV.open("w", newline="", encoding="utf-8") as f:
-        w = csv.writer(f); w.writerow(["data","ore_rilevate","temp_min_c","temp_max_c","temp_media_c","temp_notte_min_c","umidita_media_pct","pioggia_tot_mm","vento_medio_kmh","raffica_cortile_max_kmh","raffica_sinottica_max_kmh","pressione_media_hpa"])
+        w = csv.writer(f); w.writerow(["data","ore_rilevate","temp_min_c","temp_max_c","temp_media_c","temp_notte_min_c","umidita_media_pct","pioggia_tot_mm","vento_medio_kmh","raffica_stazione_max_kmh","raffica_sinottica_max_kmh","pressione_media_hpa"])
         for d in hist: w.writerow([d[k] for k in keys])
     with H_CSV.open("w", newline="", encoding="utf-8") as f:
         w = csv.writer(f); w.writerow(["ts_utc","ora_locale","temp_c","umidita_pct","pioggia_mm","vento_kmh","raffica_kmh","direzione_vento","pressione_hpa","qc_status"])
@@ -225,12 +225,12 @@ def compute_alerts(cons, live, meta):
     if tp:
         mn, w = min(tp)
         if mn <= 0: al.append({"level": "danger", "text": f"Rischio gelo nelle prossime 72 h: min consenso {mn:.1f} °C il {w}."})
-        elif mn <= 5: al.append({"level": "warn", "text": f"Fascia sbrinamento split 0–5 °C nelle prossime 72 h (min {mn:.1f} °C il {w})."})
+        elif mn <= 5: al.append({"level": "warn", "text": f"Temperature prossime allo zero (0–5 °C) nelle prossime 72 h (min {mn:.1f} °C il {w})."})
     if gp:
         mx, w = max(gp)
-        if mx >= 100: al.append({"level": "danger", "text": f"PERICOLO TETTO (>100 km/h): raffiche fino a {mx:.0f} km/h ({w}). Rischio suzione tegole."})
-        elif mx >= 80: al.append({"level": "danger", "text": f"ALLERTA TETTO (80–100 km/h): raffiche fino a {mx:.0f} km/h ({w}). Attenzione bordi/colmo e stop lavori in quota."})
-        elif mx >= 55: al.append({"level": "warn", "text": f"Vento forte (55–80 km/h): raffiche fino a {mx:.0f} km/h ({w}). Evitare lavori su tetto/ponteggio."})
+        if mx >= 100: al.append({"level": "danger", "text": f"ALLERTA ROSSA VENTO (>100 km/h): raffiche fino a {mx:.0f} km/h ({w}). Burrasca forte, possibili danni e caduta rami."})
+        elif mx >= 80: al.append({"level": "danger", "text": f"ALLERTA ARANCIONE VENTO (80–100 km/h): raffiche fino a {mx:.0f} km/h ({w}). Raffiche molto forti, prudenza all'aperto."})
+        elif mx >= 55: al.append({"level": "warn", "text": f"Vento forte (55–80 km/h): raffiche fino a {mx:.0f} km/h ({w}). Attenzione a rami e oggetti esposti."})
     if pp:
         ps = sum(p for p, _ in pp); pm, pw = max(pp)
         if ps >= 35 or pm >= 10: al.append({"level": "danger", "text": f"Piogge intense 72 h: cumulato {ps:.1f} mm (picco {pm:.1f} mm/h il {pw}). Verificare AllertaLiguria Zona C."})
@@ -241,7 +241,7 @@ def compute_alerts(cons, live, meta):
         mt = [v["temp_c"] for v in nm.values() if v.get("temp_c") is not None]
         mp = [v["precip_mm"] for v in nm.values() if v.get("precip_mm") is not None]
         if live.get("temp_c") is not None and mt and live["temp_c"] > max(mt) + 3.5:
-            al.append({"level": "warn", "text": f"Health Check IVARES55: +{live['temp_c']-max(mt):.1f} °C oltre i modelli (probabile sole sul terrazzo)."})
+            al.append({"level": "warn", "text": f"Health Check IVARES55: +{live['temp_c']-max(mt):.1f} °C oltre i modelli (possibile irraggiamento solare diretto sul sensore)."})
         if live.get("precip_rate") == 0 and sum(1 for p in mp if p >= 1.5) >= 4:
             al.append({"level": "warn", "text": "Health Check IVARES55: 0 mm/h ma modelli indicano pioggia (verificare neve/pluviometro)."})
     return al or [{"level": "ok", "text": "Nessuna criticità meteo rilevata nelle prossime 72 h."}]
@@ -281,18 +281,18 @@ select,.btn{background:var(--bg);color:var(--tx);border:1px solid #475569;border
 a{color:var(--ac);text-decoration:none}.note{color:var(--mu);font-size:.8rem;margin-top:8px}footer{margin-top:20px;color:var(--mu);font-size:.78rem;text-align:center}
 @media(max-width:640px){.wrap{padding:10px}.cbox,.card{padding:12px}.cw{height:320px}.cw.tall{height:380px}.fsb{padding:5px 8px;font-size:.76rem}.cp.fs{padding:10px!important}.cp.fs .zl{font-size:.72rem;gap:5px}.cp.fs .note{display:none}}
 </style></head><body><div class="wrap">
-<header><div><h1>Meteo Ghiggeri — 785 m s.l.m.</h1><div class="sub">Ghiggè 55 (44.386, 9.510) · <a href="https://www.wunderground.com/dashboard/pws/IVARES55" target="_blank">IVARES55</a> · <a href="https://allertaliguria.regione.liguria.it/" target="_blank">AllertaLiguria (Zona C)</a> · <a href="https://omirl.regione.liguria.it/" target="_blank">OMIRL Sensori Pro</a></div></div><div class="sub" id="upd"></div></header>
+<header><div><h1>Meteo Ghiggeri — 785 m s.l.m.</h1><div class="sub">Ghiggeri, Varese Ligure (44.386, 9.510) · <a href="https://www.wunderground.com/dashboard/pws/IVARES55" target="_blank">IVARES55</a> · <a href="https://allertaliguria.regione.liguria.it/" target="_blank">AllertaLiguria (Zona C)</a> · <a href="https://omirl.regione.liguria.it/" target="_blank">OMIRL Sensori Pro</a></div></div><div class="sub" id="upd"></div></header>
 <section id="alBox"></section>
-<h2 style="margin-top:14px" id="lTit">Rilevazione Live — Sainlogic SA6 Plus (Terrazzo P1, IVARES55)</h2>
+<h2 style="margin-top:14px" id="lTit">Rilevazione Live — Stazione Meteo IVARES55 (Sainlogic SA6 Plus)</h2>
 <section class="grid" id="lKpi"></section>
 <section class="cbox cp" id="p-temp"><div class="ch"><h2>Temperatura 72 h (°C) — Consenso Calibrato (Notte) vs 6 Modelli</h2><button type="button" class="fsb" data-p="p-temp" data-c="temp">⛶ Schermo intero</button></div><div class="cw tall"><canvas id="cTemp"></canvas></div></section>
-<section class="cbox cp" id="p-wr"><div class="ch"><h2>Precipitazioni (mm/h) &amp; Vento / Raffiche Sinottiche (km/h) — Consenso 72 h</h2><button type="button" class="fsb" data-p="p-wr" data-c="wr">⛶ Schermo intero</button></div><div class="cw"><canvas id="cWr"></canvas></div><div class="note">Vento e raffiche derivano dal consenso modelli (non calibrati sul palo sotto colmo).</div></section>
+<section class="cbox cp" id="p-wr"><div class="ch"><h2>Precipitazioni (mm/h) &amp; Vento / Raffiche Sinottiche (km/h) — Consenso 72 h</h2><button type="button" class="fsb" data-p="p-wr" data-c="wr">⛶ Schermo intero</button></div><div class="cw"><canvas id="cWr"></canvas></div><div class="note">Vento e raffiche a 10 m in campo aperto derivano dal consenso dei modelli, senza calibrazione sulla stazione locale.</div></section>
 <section class="card"><h2>Affidabilità Storica Modelli vs IVARES55 (ultimi 30 gg, lead 6–48 h)</h2><div class="tw"><table><thead><tr><th>Modello</th><th>Ore Notturne (22–06)</th><th>MAE Notte (°C)</th><th>Bias Notte</th><th>Peso Temp</th><th>Pioggia Sì/No (T&gt;2.5°C)</th></tr></thead><tbody id="sBody"></tbody></table></div><div class="note">Calibrazione automatica attiva dopo 24 ore notturne verificate. Bias diurno escluso.</div></section>
-<section class="card"><div class="tb"><h2 style="margin:0">Archivio Storico Giornaliero — IVARES55 &amp; Raffiche Tetto</h2><div class="act"><select id="mFilt" aria-label="Filtra mese"></select><a class="btn" href="storico_giornaliero.csv" download>⬇ CSV Giornaliero</a><a class="btn" href="storico_orario.csv" download>⬇ CSV Orario</a></div></div>
+<section class="card"><div class="tb"><h2 style="margin:0">Archivio Storico Giornaliero — IVARES55 &amp; Raffiche</h2><div class="act"><select id="mFilt" aria-label="Filtra mese"></select><a class="btn" href="storico_giornaliero.csv" download>⬇ CSV Giornaliero</a><a class="btn" href="storico_orario.csv" download>⬇ CSV Orario</a></div></div>
 <div class="mg" id="hKpi"></div>
 <div class="cp subp" id="p-h"><div class="ch"><h3>Temperature &amp; Precipitazioni Giornaliere (IVARES55)</h3><button type="button" class="fsb" data-p="p-h" data-c="h">⛶ Schermo intero</button></div><div class="cw"><canvas id="cH"></canvas></div></div>
-<div class="cp subp" id="p-hw"><div class="ch"><h3>Storico Raffiche di Vento (km/h) — Zone Allarme Piano Tetto (NTC 2018 Zona 7)</h3><button type="button" class="fsb" data-p="p-hw" data-c="hw">⛶ Schermo intero</button></div><div class="zl"><span class="zp"><span class="dot" style="background:#f59e0b"></span><strong>55–80</strong> Stop lavori tetto</span><span class="zp"><span class="dot" style="background:#f97316"></span><strong>80–100</strong> Allerta bordi/colmo</span><span class="zp"><span class="dot" style="background:#ef4444"></span><strong>&gt;100</strong> Pericolo tegole</span></div><div class="cw"><canvas id="cHw"></canvas></div><div class="note">Raffica max sinottica 10 m (modelli) vs raffica reale IVARES55 sotto colmo.</div></div>
-<div class="ts"><table><thead><tr><th>Data</th><th>T Min</th><th>T Max</th><th>T Media</th><th>T Min Notte</th><th>Pioggia</th><th>Raffica Cortile</th><th>Raffica Tetto (10m)</th><th>Pressione</th><th>Ore</th></tr></thead><tbody id="hBody"></tbody></table></div>
+<div class="cp subp" id="p-hw"><div class="ch"><h3>Storico Raffiche di Vento (km/h): Fasce di Intensità (10 m)</h3><button type="button" class="fsb" data-p="p-hw" data-c="hw">⛶ Schermo intero</button></div><div class="zl"><span class="zp"><span class="dot" style="background:#f59e0b"></span><strong>55–80</strong> Vento forte</span><span class="zp"><span class="dot" style="background:#f97316"></span><strong>80–100</strong> Burrasca</span><span class="zp"><span class="dot" style="background:#ef4444"></span><strong>&gt;100</strong> Vento estremo</span></div><div class="cw"><canvas id="cHw"></canvas></div><div class="note">Raffica max stimata a 10 m (modelli) vs raffica max rilevata da IVARES55.</div></div>
+<div class="ts"><table><thead><tr><th>Data</th><th>T Min</th><th>T Max</th><th>T Media</th><th>T Min Notte</th><th>Pioggia</th><th>Raffica Stazione</th><th>Raffica 10 m (Modelli)</th><th>Pressione</th><th>Ore</th></tr></thead><tbody id="hBody"></tbody></table></div>
 <div class="note">Archivio permanente su SQLite e CSV scaricabili sopra.</div></section>
 <footer>Aggiornamento automatico · Open-Meteo Multi-Model &amp; Weather Underground PWS (IVARES55)</footer></div>
 <script>
@@ -300,14 +300,14 @@ const D=__DATA_JSON__,CH={},mob=innerWidth<=640,$=id=>document.getElementById(id
 $("upd").textContent="Aggiornato: "+D.gen;
 D.alerts.forEach(a=>{const d=document.createElement("div");d.className="alert "+a.level;d.textContent=a.text;$("alBox").appendChild(d)});
 const L=D.live;
-if(L&&L.is_cached)$("lTit").textContent=`Rilevazione Live — Sainlogic SA6 Plus (Cache ${L.obs_time_local}, WU non raggiungibile)`;
-(L?[["Temperatura",L.temp_c!=null?L.temp_c.toFixed(1)+" °C":"n/d"],["Umidità",L.humidity!=null?L.humidity+" %":"n/d"],["Vento / Raffiche (cortile)",(L.wind_kmh??"n/d")+" / "+(L.gust_kmh??"n/d")+" km/h"],["Pioggia 24 h (rolling)",L.precip_total!=null?L.precip_total.toFixed(1)+" mm":"n/d"],["Pressione",L.pressure_hpa!=null?L.pressure_hpa.toFixed(1)+" hPa":"n/d"]]:[["Stazione IVARES55","Offline >3 h o API Key assente"]]).forEach(([k,v])=>$("lKpi").innerHTML+=`<div class="card"><div class="kl">${k}</div><div class="kv">${v}</div></div>`);
+if(L&&L.is_cached)$("lTit").textContent=`Rilevazione Live — Stazione Meteo IVARES55 (Cache ${L.obs_time_local}, WU non raggiungibile)`;
+(L?[["Temperatura",L.temp_c!=null?L.temp_c.toFixed(1)+" °C":"n/d"],["Umidità",L.humidity!=null?L.humidity+" %":"n/d"],["Vento / Raffiche (stazione)",(L.wind_kmh??"n/d")+" / "+(L.gust_kmh??"n/d")+" km/h"],["Pioggia 24 h (rolling)",L.precip_total!=null?L.precip_total.toFixed(1)+" mm":"n/d"],["Pressione",L.pressure_hpa!=null?L.pressure_hpa.toFixed(1)+" hPa":"n/d"]]:[["Stazione IVARES55","Offline >3 h o API Key assente"]]).forEach(([k,v])=>$("lKpi").innerHTML+=`<div class="card"><div class="kl">${k}</div><div class="kv">${v}</div></div>`);
 const baseOpt=(lim,sc)=>({responsive:true,maintainAspectRatio:false,interaction:{mode:"index",intersect:false},plugins:{legend:{labels:{color:"#cbd5e1",boxWidth:mob?10:12,padding:mob?8:10,font:{size:mob?10:12}}}},scales:{x:{ticks:{color:"#94a3b8",maxTicksLimit:lim,maxRotation:45},grid:{color:"#1e293b"}},...sc}});
 const lbl=D.cons.map(h=>h.label_local),cols=["#94a3b8","#a78bfa","#34d399","#fbbf24","#f472b6","#60a5fa"],mk=Object.keys(D.models);
 CH.temp=new Chart($("cTemp"),{type:"line",data:{labels:lbl,datasets:[{label:"Consenso Ghiggeri",data:D.cons.map(h=>h.temp_c),borderColor:"#38bdf8",backgroundColor:"#38bdf8",borderWidth:3,pointRadius:0,tension:.25},...mk.map((k,i)=>({label:D.models[k],data:D.cons.map(h=>h.models[k]?h.models[k].temp_c:null),borderColor:cols[i%6],borderWidth:1,borderDash:[4,4],pointRadius:0,tension:.25}))]},options:baseOpt(mob?6:12,{y:{ticks:{color:"#94a3b8"},grid:{color:"#334155"}}})});
 CH.wr=new Chart($("cWr"),{data:{labels:lbl,datasets:[{type:"bar",label:"Pioggia (mm/h)",data:D.cons.map(h=>h.precip_mm),backgroundColor:"rgba(56,189,248,.55)",yAxisID:"yR"},{type:"line",label:"Raffiche (km/h)",data:D.cons.map(h=>h.gust_kmh),borderColor:"#ef4444",borderWidth:2,pointRadius:0,yAxisID:"yW"},{type:"line",label:"Vento Medio (km/h)",data:D.cons.map(h=>h.wind_kmh),borderColor:"#f59e0b",borderWidth:1.5,pointRadius:0,yAxisID:"yW"}]},options:baseOpt(mob?6:12,{yW:{position:"left",title:{display:true,text:"km/h",color:"#94a3b8"},ticks:{color:"#94a3b8"},grid:{color:"#334155"}},yR:{position:"right",min:0,title:{display:true,text:"mm/h",color:"#38bdf8"},ticks:{color:"#38bdf8"},grid:{drawOnChartArea:false}}})});
 mk.sort((a,b)=>(D.scores.temp_night[b]?.weight??0)-(D.scores.temp_night[a]?.weight??0)).forEach(k=>{const t=D.scores.temp_night[k]||{},r=D.scores.precip_binary[k]||{},n=t.samples||0;$("sBody").innerHTML+=`<tr><td><strong>${D.models[k]}</strong></td><td>${n<24?n+"/24 (calibr.)":n}</td><td>${t.mae!=null?t.mae.toFixed(2):"—"}</td><td>${t.mae!=null?(t.bias>=0?"+":"")+t.bias.toFixed(2)+" °C":"—"}</td><td>${((t.weight||0)*100).toFixed(1)}%</td><td>${r.hit_pct!=null?`${r.hit_pct}% (${r.samples} h)`:"—"}</td></tr>`});
-const zPlug={id:"wz",beforeDatasetsDraw(ch){const{ctx,chartArea:a,scales:{y}}=ch;if(!a||!y)return;const zs=[[55,80,"rgba(245,158,11,.12)","rgba(245,158,11,.65)","55 km/h · Stop tetto"],[80,100,"rgba(249,115,22,.16)","rgba(249,115,22,.75)","80 km/h · Allerta bordi/colmo"],[100,Math.max(y.max,120),"rgba(239,68,68,.20)","rgba(239,68,68,.85)","100 km/h · Pericolo tegole"]];ctx.save();ctx.beginPath();ctx.rect(a.left,a.top,a.right-a.left,a.bottom-a.top);ctx.clip();zs.forEach(([mn,mx,fl,ln,tx])=>{const yt=Math.max(a.top,y.getPixelForValue(mx)),yb=Math.min(a.bottom,y.getPixelForValue(mn));if(yb>yt){ctx.fillStyle=fl;ctx.fillRect(a.left,yt,a.right-a.left,yb-yt)}const yl=y.getPixelForValue(mn);if(yl>=a.top&&yl<=a.bottom){ctx.strokeStyle=ln;ctx.lineWidth=1;ctx.setLineDash([5,4]);ctx.beginPath();ctx.moveTo(a.left,yl);ctx.lineTo(a.right,yl);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle=ln;ctx.font="600 10px sans-serif";ctx.fillText(tx,a.left+6,yl-4)}});ctx.restore()}};
+const zPlug={id:"wz",beforeDatasetsDraw(ch){const{ctx,chartArea:a,scales:{y}}=ch;if(!a||!y)return;const zs=[[55,80,"rgba(245,158,11,.12)","rgba(245,158,11,.65)","55 km/h · Vento forte"],[80,100,"rgba(249,115,22,.16)","rgba(249,115,22,.75)","80 km/h · Burrasca"],[100,Math.max(y.max,120),"rgba(239,68,68,.20)","rgba(239,68,68,.85)","100 km/h · Vento estremo"]];ctx.save();ctx.beginPath();ctx.rect(a.left,a.top,a.right-a.left,a.bottom-a.top);ctx.clip();zs.forEach(([mn,mx,fl,ln,tx])=>{const yt=Math.max(a.top,y.getPixelForValue(mx)),yb=Math.min(a.bottom,y.getPixelForValue(mn));if(yb>yt){ctx.fillStyle=fl;ctx.fillRect(a.left,yt,a.right-a.left,yb-yt)}const yl=y.getPixelForValue(mn);if(yl>=a.top&&yl<=a.bottom){ctx.strokeStyle=ln;ctx.lineWidth=1;ctx.setLineDash([5,4]);ctx.beginPath();ctx.moveTo(a.left,yl);ctx.lineTo(a.right,yl);ctx.stroke();ctx.setLineDash([]);ctx.fillStyle=ln;ctx.font="600 10px sans-serif";ctx.fillText(tx,a.left+6,yl-4)}});ctx.restore()}};
 const gB=v=>v==null?"—":`<span class="bd ${v>=100?"bdg":v>=80?"bo":v>=55?"bw":"bk"}">${v.toFixed(1)} km/h</span>`;
 const sC=v=>v==null?"rgba(148,163,184,.3)":v>=100?"rgba(239,68,68,.85)":v>=80?"rgba(249,115,22,.85)":v>=55?"rgba(245,158,11,.82)":"rgba(56,189,248,.65)";
 const fV=(v,u)=>v!=null?v.toFixed(1)+" "+u:"—",allH=D.hist||[],mf=$("mFilt");
@@ -316,13 +316,13 @@ function renH(sel){
   const rows=sel==="ALL"?allH:allH.filter(d=>d.day_local.startsWith(sel));
   const tmn=rows.map(r=>r.temp_min).filter(v=>v!=null),tmx=rows.map(r=>r.temp_max).filter(v=>v!=null);
   const rt=rows.reduce((a,r)=>a+(r.precip_sum_mm||0),0),cg=rows.map(r=>r.gust_max_kmh).filter(v=>v!=null),sg=rows.map(r=>r.synoptic_gust_max_kmh).filter(v=>v!=null);
-  $("hKpi").innerHTML=[["Giorni",rows.length],["T Min / Max",(tmn.length?Math.min(...tmn).toFixed(1):"—")+" / "+(tmx.length?Math.max(...tmx).toFixed(1):"—")+" °C"],["Pioggia Tot.",rt.toFixed(1)+" mm"],["Raffica Cortile",cg.length?Math.max(...cg).toFixed(1)+" km/h":"—"],["Raffica Tetto",sg.length?Math.max(...sg).toFixed(1)+" km/h":"—"],["Giorni ≥80",rows.filter(r=>r.synoptic_gust_max_kmh>=80).length]].map(([k,v])=>`<div class="mk"><div class="kl">${k}</div><div class="kv">${v}</div></div>`).join("");
+  $("hKpi").innerHTML=[["Giorni",rows.length],["T Min / Max",(tmn.length?Math.min(...tmn).toFixed(1):"—")+" / "+(tmx.length?Math.max(...tmx).toFixed(1):"—")+" °C"],["Pioggia Tot.",rt.toFixed(1)+" mm"],["Raffica Stazione",cg.length?Math.max(...cg).toFixed(1)+" km/h":"—"],["Raffica 10 m",sg.length?Math.max(...sg).toFixed(1)+" km/h":"—"],["Giorni ≥80",rows.filter(r=>r.synoptic_gust_max_kmh>=80).length]].map(([k,v])=>`<div class="mk"><div class="kl">${k}</div><div class="kv">${v}</div></div>`).join("");
   $("hBody").innerHTML=rows.length?rows.map(d=>`<tr><td><strong>${d.day_local}</strong></td><td>${fV(d.temp_min,"°C")}</td><td>${fV(d.temp_max,"°C")}</td><td>${fV(d.temp_avg,"°C")}</td><td>${fV(d.temp_night_min,"°C")}</td><td>${fV(d.precip_sum_mm,"mm")}</td><td>${fV(d.gust_max_kmh,"km/h")}</td><td>${gB(d.synoptic_gust_max_kmh)}</td><td>${fV(d.pressure_avg_hpa,"hPa")}</td><td>${d.hours_count}/24</td></tr>`).join(""):`<tr><td colspan="10" style="color:#94a3b8">Nessun dato.</td></tr>`;
   const ch=[...rows].reverse().slice(-90),hl=ch.map(d=>d.day_local.slice(5)),sv=ch.map(d=>d.synoptic_gust_max_kmh);
   if(CH.h)CH.h.destroy();
   CH.h=new Chart($("cH"),{data:{labels:hl,datasets:[{type:"bar",label:"Pioggia (mm)",data:ch.map(d=>d.precip_sum_mm),backgroundColor:"rgba(56,189,248,.45)",yAxisID:"yR"},{type:"line",label:"T Max (°C)",data:ch.map(d=>d.temp_max),borderColor:"#f59e0b",borderWidth:2,pointRadius:2,tension:.2,yAxisID:"yT"},{type:"line",label:"T Min (°C)",data:ch.map(d=>d.temp_min),borderColor:"#38bdf8",borderWidth:2,pointRadius:2,tension:.2,yAxisID:"yT"}]},options:baseOpt(mob?7:15,{yT:{position:"left",title:{display:true,text:"°C",color:"#94a3b8"},ticks:{color:"#94a3b8"},grid:{color:"#334155"}},yR:{position:"right",min:0,title:{display:true,text:"mm/g",color:"#38bdf8"},ticks:{color:"#38bdf8"},grid:{drawOnChartArea:false}}})});
   if(CH.hw)CH.hw.destroy();
-  CH.hw=new Chart($("cHw"),{data:{labels:hl,datasets:[{type:"bar",label:"Raffica Tetto 10 m (Modelli)",data:sv,backgroundColor:sv.map(sC),borderRadius:4,order:2},{type:"line",label:"Raffica Cortile (IVARES55)",data:ch.map(d=>d.gust_max_kmh),borderColor:"#e2e8f0",backgroundColor:"#e2e8f0",borderWidth:2,pointRadius:3,tension:.2,order:1}]},options:baseOpt(mob?7:15,{y:{min:0,suggestedMax:115,title:{display:true,text:"km/h",color:"#94a3b8"},ticks:{color:"#94a3b8",stepSize:20},grid:{color:"#334155"}}}),plugins:[zPlug]});
+  CH.hw=new Chart($("cHw"),{data:{labels:hl,datasets:[{type:"bar",label:"Raffica Max 10 m (Modelli)",data:sv,backgroundColor:sv.map(sC),borderRadius:4,order:2},{type:"line",label:"Raffica Max Stazione (IVARES55)",data:ch.map(d=>d.gust_max_kmh),borderColor:"#e2e8f0",backgroundColor:"#e2e8f0",borderWidth:2,pointRadius:3,tension:.2,order:1}]},options:baseOpt(mob?7:15,{y:{min:0,suggestedMax:115,title:{display:true,text:"km/h",color:"#94a3b8"},ticks:{color:"#94a3b8",stepSize:20},grid:{color:"#334155"}}}),plugins:[zPlug]});
 }
 mf.addEventListener("change",e=>renH(e.target.value));renH("ALL");
 let aP=null,aK=null;
