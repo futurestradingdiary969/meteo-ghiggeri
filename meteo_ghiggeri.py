@@ -861,6 +861,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Meteo Ghiggeri (785 m) — Multi-Modello + Archivio IVARES55</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='46' cy='18' r='12' fill='%23fbbf24'/%3E%3Cpath d='M4 56L26 18l13 21 8-12 13 29z' fill='%2338bdf8'/%3E%3Cpath d='M26 18l-7 12 7-3 7 3z' fill='%23f8fafc'/%3E%3C/svg%3E">
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 <style>
   :root { --bg:#0f172a; --card:#1e293b; --text:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --orange:#f97316; --danger:#ef4444; }
