@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
 Agente Meteo Multi-Fonte per Località Ghiggè 55 (Varese Ligure, SP — 785 m)
-Rev. 3.2 (Resilienza Open-Meteo + Fallback SQLite):
-- Pausa (1.5 s) e retry con backoff su Open-Meteo (previene HTTP 429 su IP condivisi GitHub Actions)
-- Fallback automatico all'ultimo run valido salvato in SQLite se uno o più modelli falliscono
-- Eliminato falso banner verde "Nessuna criticità" in caso di assenza previsioni
-- Fix pioggia Sainlogic SA6 Plus (precipTotal = cumulato mobile 24 h)
-- Alert operativi 72 h + Archivio storico permanente SQLite + CSV scaricabili
+Rev. 3.3 (Storico Raffiche + Zone di Allarme + Resilienza Live IVARES55):
+- Nuovo grafico dedicato "Storico Raffiche di Vento" nella sezione Archivio con 3 zone di allarme
+  (55–80 km/h Gialla lavori/tetto, 80–100 km/h Arancione bordi/colmo, >100 km/h Rossa pericolo manto)
+- Doppia serie storica: Raffica Max Sinottica 10 m (modelli, permanente in daily_archive) + Raffica Max Cortile (IVARES55)
+- Migrazione automatica SQLite (aggiunta colonna synoptic_gust_max_kmh senza perdita dati)
+- Retry + fallback cache SQLite (< 3 h) anche per il riquadro Live IVARES55
+- Pausa + retry/backoff Open-Meteo + fallback SQLite + fix pioggia rolling 24 h
 """
 
 import csv
@@ -57,13 +58,19 @@ NIGHT_HOURS_LOCAL = {22, 23, 0, 1, 2, 3, 4, 5}
 EVAL_WINDOW_DAYS = 30
 FORECAST_RETENTION_DAYS = 90
 FALLBACK_MAX_AGE_HOURS = 18
+LIVE_CACHE_MAX_AGE_HOURS = 3
 MIN_LEAD_H = 6
 MAX_LEAD_H = 48
 MIN_NIGHT_SAMPLES = 24
 RAIN_THRESHOLD_MM = 0.4
 SNOW_SAFE_TEMP_C = 2.5
 
-HTTP_HEADERS = {"User-Agent": "meteo-ghiggeri/3.2 (non-commercial personal weather dashboard)"}
+# Soglie di allarme raffiche (km/h a 10 m / piano tetto — Ghiggè 55, NTC 2018 Zona 7)
+GUST_WARN_KMH = 55.0
+GUST_ALERT_KMH = 80.0
+GUST_DANGER_KMH = 100.0
+
+HTTP_HEADERS = {"User-Agent": "meteo-ghiggeri/3.3 (non-commercial personal weather dashboard)"}
 
 
 def init_db(conn: sqlite3.Connection) -> None:
@@ -92,6 +99,7 @@ def init_db(conn: sqlite3.Connection) -> None:
             precip_sum_mm REAL,
             wind_avg_kmh REAL,
             gust_max_kmh REAL,
+            synoptic_gust_max_kmh REAL,
             pressure_avg_hpa REAL
         );
 
@@ -123,6 +131,10 @@ def init_db(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    # Migrazione automatica sicura per database creati con v3.0-v3.2
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(daily_archive)").fetchall()}
+    if "synoptic_gust_max_kmh" not in cols:
+        conn.execute("ALTER TABLE daily_archive ADD COLUMN synoptic_gust_max_kmh REAL")
     conn.commit()
 
 
@@ -134,7 +146,8 @@ def prune_old_forecasts(conn: sqlite3.Connection) -> None:
     conn.commit()
 
 
-def fetch_wu_current() -> dict | None:
+def fetch_wu_current(conn: sqlite3.Connection) -> dict | None:
+    """Acquisisce il live IVARES55 con 2 tentativi; se temporaneamente offline usa cache SQLite < 3 h."""
     if not WU_API_KEY:
         print("[WARN] WU_API_KEY non impostata: salto acquisizione live IVARES55.")
         return None
@@ -146,28 +159,68 @@ def fetch_wu_current() -> dict | None:
         "numericPrecision": "decimal",
         "apiKey": WU_API_KEY,
     }
-    try:
-        r = requests.get(url, params=params, headers=HTTP_HEADERS, timeout=20)
-        r.raise_for_status()
-        obs_list = r.json().get("observations", [])
-        if not obs_list:
-            return None
-        o = obs_list[0]
-        m = o.get("metric", {})
+    for attempt in range(2):
+        try:
+            r = requests.get(url, params=params, headers=HTTP_HEADERS, timeout=20)
+            if r.status_code == 204:
+                print(f"[WARN] Weather Underground live tentativo {attempt + 1}/2: HTTP 204 (nessun dato recente).")
+                if attempt == 0:
+                    time.sleep(2.0)
+                continue
+            r.raise_for_status()
+            obs_list = r.json().get("observations", [])
+            if obs_list:
+                o = obs_list[0]
+                m = o.get("metric", {})
+                return {
+                    "obs_time_local": o.get("obsTimeLocal"),
+                    "temp_c": m.get("temp"),
+                    "humidity": o.get("humidity"),
+                    "wind_kmh": m.get("windSpeed"),
+                    "gust_kmh": m.get("windGust"),
+                    "precip_rate": m.get("precipRate"),
+                    "precip_total": m.get("precipTotal"),
+                    "pressure_hpa": m.get("pressure"),
+                    "qc_status": o.get("qcStatus", -1),
+                    "is_cached": False,
+                }
+        except Exception as exc:
+            print(f"[WARN] Weather Underground live tentativo {attempt + 1}/2 fallito: {exc}")
+            if attempt == 0:
+                time.sleep(2.0)
+
+    # Fallback all'ultima ora valida salvata in observations (< 3 h)
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=LIVE_CACHE_MAX_AGE_HOURS)).strftime(
+        "%Y-%m-%dT%H:00Z"
+    )
+    row = conn.execute(
+        """
+        SELECT ts_utc, temp_c, humidity, wind_kmh, gust_kmh, pressure_hpa, qc_status
+        FROM observations
+        WHERE ts_utc >= ?
+        ORDER BY ts_utc DESC
+        LIMIT 1
+        """,
+        (cutoff,),
+    ).fetchone()
+    if row:
+        dt_loc = datetime.strptime(row[0], "%Y-%m-%dT%H:00Z").replace(
+            tzinfo=timezone.utc
+        ).astimezone(LOCAL_TZ)
+        print(f"[INFO] Live IVARES55 non raggiungibile: uso ultima ora in archivio ({dt_loc.strftime('%H:%M')}).")
         return {
-            "obs_time_local": o.get("obsTimeLocal"),
-            "temp_c": m.get("temp"),
-            "humidity": o.get("humidity"),
-            "wind_kmh": m.get("windSpeed"),
-            "gust_kmh": m.get("windGust"),
-            "precip_rate": m.get("precipRate"),
-            "precip_total": m.get("precipTotal"),
-            "pressure_hpa": m.get("pressure"),
-            "qc_status": o.get("qcStatus", -1),
+            "obs_time_local": dt_loc.strftime("%Y-%m-%d %H:%M"),
+            "temp_c": row[1],
+            "humidity": row[2],
+            "wind_kmh": row[3],
+            "gust_kmh": row[4],
+            "precip_rate": None,
+            "precip_total": None,
+            "pressure_hpa": row[5],
+            "qc_status": row[6],
+            "is_cached": True,
         }
-    except Exception as exc:
-        print(f"[ERR] Weather Underground live fallita: {exc}")
-        return None
+    return None
 
 
 def ingest_wu_hourly_7day(conn: sqlite3.Connection) -> int:
@@ -183,6 +236,9 @@ def ingest_wu_hourly_7day(conn: sqlite3.Connection) -> int:
     }
     try:
         r = requests.get(url, params=params, headers=HTTP_HEADERS, timeout=25)
+        if r.status_code == 204:
+            print("[WARN] Weather Underground 7day hourly: HTTP 204.")
+            return 0
         r.raise_for_status()
         obs_list = r.json().get("observations", [])
     except Exception as exc:
@@ -253,7 +309,59 @@ def ingest_wu_hourly_7day(conn: sqlite3.Connection) -> int:
     return len(rows)
 
 
+def compute_daily_synoptic_gusts(conn: sqlite3.Connection) -> dict[str, float]:
+    """
+    Calcola la raffica massima sinottica giornaliera (10 m, consenso modelli)
+    per tutte le ore trascorse fino ad adesso (target_utc <= now_utc),
+    usando per ogni modello e ora il run più vicino all'evento (min lead_hours).
+    """
+    now_iso = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0).strftime(
+        "%Y-%m-%dT%H:00Z"
+    )
+    cur = conn.execute(
+        """
+        SELECT f.target_utc, f.model, f.gust_kmh
+        FROM forecasts f
+        INNER JOIN (
+            SELECT model, target_utc, MIN(lead_hours) AS min_lead
+            FROM forecasts
+            WHERE target_utc <= ? AND gust_kmh IS NOT NULL
+            GROUP BY model, target_utc
+        ) best
+          ON f.model = best.model
+         AND f.target_utc = best.target_utc
+         AND f.lead_hours = best.min_lead
+        WHERE f.gust_kmh IS NOT NULL
+        """,
+        (now_iso,),
+    )
+    by_ts = defaultdict(dict)
+    for ts_utc, model_slug, gust_val in cur.fetchall():
+        by_ts[ts_utc][model_slug] = gust_val
+
+    daily_max = {}
+    for ts_utc, m_vals in by_ts.items():
+        num, den = 0.0, 0.0
+        for m, g in m_vals.items():
+            w = PRIOR_WEIGHTS.get(m, 0.05)
+            num += w * g
+            den += w
+        if den <= 0:
+            continue
+        cons_gust = round(num / den, 1)
+        dt_loc = datetime.strptime(ts_utc, "%Y-%m-%dT%H:00Z").replace(
+            tzinfo=timezone.utc
+        ).astimezone(LOCAL_TZ)
+        day_str = dt_loc.strftime("%Y-%m-%d")
+        if day_str not in daily_max or cons_gust > daily_max[day_str]:
+            daily_max[day_str] = cons_gust
+
+    return daily_max
+
+
 def update_daily_archive(conn: sqlite3.Connection) -> list[dict]:
+    synoptic_daily = compute_daily_synoptic_gusts(conn)
+
     cur = conn.execute(
         """
         SELECT ts_utc, temp_c, humidity, wind_kmh, gust_kmh, precip_mm, pressure_hpa
@@ -292,6 +400,7 @@ def update_daily_archive(conn: sqlite3.Connection) -> list[dict]:
                 round(sum(precs), 1) if precs else 0.0,
                 round(sum(winds) / len(winds), 1) if winds else None,
                 round(max(gusts), 1) if gusts else None,
+                synoptic_daily.get(day_str),
                 round(sum(press) / len(press), 1) if press else None,
             )
         )
@@ -299,10 +408,22 @@ def update_daily_archive(conn: sqlite3.Connection) -> list[dict]:
     if db_rows:
         conn.executemany(
             """
-            INSERT OR REPLACE INTO daily_archive
+            INSERT INTO daily_archive
             (day_local, hours_count, temp_min, temp_max, temp_avg, temp_night_min,
-             humidity_avg, precip_sum_mm, wind_avg_kmh, gust_max_kmh, pressure_avg_hpa)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             humidity_avg, precip_sum_mm, wind_avg_kmh, gust_max_kmh, synoptic_gust_max_kmh, pressure_avg_hpa)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(day_local) DO UPDATE SET
+                hours_count = excluded.hours_count,
+                temp_min = excluded.temp_min,
+                temp_max = excluded.temp_max,
+                temp_avg = excluded.temp_avg,
+                temp_night_min = excluded.temp_night_min,
+                humidity_avg = excluded.humidity_avg,
+                precip_sum_mm = excluded.precip_sum_mm,
+                wind_avg_kmh = excluded.wind_avg_kmh,
+                gust_max_kmh = excluded.gust_max_kmh,
+                synoptic_gust_max_kmh = COALESCE(excluded.synoptic_gust_max_kmh, daily_archive.synoptic_gust_max_kmh),
+                pressure_avg_hpa = excluded.pressure_avg_hpa
             """,
             db_rows,
         )
@@ -311,7 +432,7 @@ def update_daily_archive(conn: sqlite3.Connection) -> list[dict]:
     cur_out = conn.execute(
         """
         SELECT day_local, hours_count, temp_min, temp_max, temp_avg, temp_night_min,
-               humidity_avg, precip_sum_mm, wind_avg_kmh, gust_max_kmh, pressure_avg_hpa
+               humidity_avg, precip_sum_mm, wind_avg_kmh, gust_max_kmh, synoptic_gust_max_kmh, pressure_avg_hpa
         FROM daily_archive
         ORDER BY day_local DESC
         """
@@ -334,7 +455,8 @@ def export_csv_archives(conn: sqlite3.Connection, daily_history: list[dict]) -> 
                 "umidita_media_pct",
                 "pioggia_tot_mm",
                 "vento_medio_kmh",
-                "raffica_max_kmh",
+                "raffica_cortile_max_kmh",
+                "raffica_sinottica_max_kmh",
                 "pressione_media_hpa",
             ]
         )
@@ -351,6 +473,7 @@ def export_csv_archives(conn: sqlite3.Connection, daily_history: list[dict]) -> 
                     d["precip_sum_mm"],
                     d["wind_avg_kmh"],
                     d["gust_max_kmh"],
+                    d["synoptic_gust_max_kmh"],
                     d["pressure_avg_hpa"],
                 ]
             )
@@ -388,7 +511,6 @@ def export_csv_archives(conn: sqlite3.Connection, daily_history: list[dict]) -> 
 def load_cached_model_from_db(
     conn: sqlite3.Connection, model_slug: str, now_utc: datetime
 ) -> tuple[dict, str | None]:
-    """Carica da SQLite l'ultimo run valido per un modello se Open-Meteo fallisce."""
     min_issued = (now_utc - timedelta(hours=FALLBACK_MAX_AGE_HOURS)).strftime("%Y-%m-%dT%H:00Z")
     now_iso = now_utc.strftime("%Y-%m-%dT%H:00Z")
     row = conn.execute(
@@ -423,10 +545,6 @@ def load_cached_model_from_db(
 
 
 def fetch_open_meteo_models(conn: sqlite3.Connection) -> tuple[dict, dict]:
-    """
-    Scarica i 6 modelli con pausa e retry/backoff (anti-429).
-    Se un modello fallisce, usa automaticamente l'ultimo run valido in SQLite.
-    """
     now_utc = datetime.now(timezone.utc).replace(minute=0, second=0, microsecond=0)
     issued_utc = now_utc.strftime("%Y-%m-%dT%H:00Z")
     latest_by_model = {}
@@ -662,7 +780,6 @@ def build_consensus(latest_by_model: dict, scores: dict, horizon_hours: int = 72
 
 
 def compute_alerts(consensus: list[dict], live: dict | None, forecast_meta: dict) -> list[dict]:
-    """Alert operativi 72 h + segnalazione esplicita di fallback/indisponibilità Open-Meteo."""
     alerts = []
 
     cached = forecast_meta.get("cached_models", {})
@@ -704,10 +821,12 @@ def compute_alerts(consensus: list[dict], live: dict | None, forecast_meta: dict
 
     if gust_pts:
         g_max, g_when = max(gust_pts, key=lambda x: x[0])
-        if g_max >= 55.0:
-            alerts.append({"level": "danger", "text": f"Raffiche forti previste nelle prossime 72 h fino a {g_max:.0f} km/h ({g_when}): evitare lavori in quota/tetto."})
-        elif g_max >= 35.0:
-            alerts.append({"level": "warn", "text": f"Vento sostenuto previsto nelle prossime 72 h (raffiche fino a {g_max:.0f} km/h il {g_when})."})
+        if g_max >= GUST_DANGER_KMH:
+            alerts.append({"level": "danger", "text": f"PERICOLO TETTO (>100 km/h): raffiche previste fino a {g_max:.0f} km/h ({g_when}). Rischio suzione su manto tegole."})
+        elif g_max >= GUST_ALERT_KMH:
+            alerts.append({"level": "danger", "text": f"ALLERTA TETTO (80–100 km/h): raffiche previste fino a {g_max:.0f} km/h ({g_when}). Attenzione bordi/colmo e stop lavori in quota."})
+        elif g_max >= GUST_WARN_KMH:
+            alerts.append({"level": "warn", "text": f"Vento forte (55–80 km/h): raffiche previste fino a {g_max:.0f} km/h ({g_when}). Evitare lavori su tetto/ponteggio."})
 
     if prec_pts:
         p_sum = sum(p for p, _ in prec_pts)
@@ -720,7 +839,7 @@ def compute_alerts(consensus: list[dict], live: dict | None, forecast_meta: dict
     if t_spreads and max(t_spreads) >= 5.0:
         alerts.append({"level": "info", "text": f"Elevata incertezza tra i 6 modelli nelle prossime 72 h (divario massimo temperatura: {max(t_spreads):.1f} °C)."})
 
-    if live and consensus:
+    if live and not live.get("is_cached") and consensus:
         now_models = consensus[0]["models"]
         m_temps = [v["temp_c"] for v in now_models.values() if v.get("temp_c") is not None]
         m_precs = [v["precip_mm"] for v in now_models.values() if v.get("precip_mm") is not None]
@@ -744,13 +863,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 <title>Meteo Ghiggeri (785 m) — Multi-Modello + Archivio IVARES55</title>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
 <style>
-  :root { --bg:#0f172a; --card:#1e293b; --text:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --danger:#ef4444; }
+  :root { --bg:#0f172a; --card:#1e293b; --text:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --orange:#f97316; --danger:#ef4444; }
   * { box-sizing:border-box; }
   body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--text); line-height:1.45; }
   .wrap { max-width:1100px; margin:0 auto; padding:16px; }
   header { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:baseline; gap:8px; margin-bottom:16px; border-bottom:1px solid #334155; padding-bottom:12px; }
   h1 { margin:0; font-size:1.35rem; }
   h2 { font-size:1rem; margin:0 0 8px; }
+  h3 { font-size:0.92rem; margin:16px 0 6px; color:#e2e8f0; }
   .sub { color:var(--muted); font-size:0.86rem; }
   .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(155px,1fr)); gap:12px; margin-bottom:16px; }
   .card { background:var(--card); border-radius:12px; padding:14px; border:1px solid #334155; margin-bottom:16px; }
@@ -765,14 +885,22 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   th, td { padding:8px 10px; text-align:left; border-bottom:1px solid #334155; white-space:nowrap; }
   th { color:var(--muted); font-weight:600; background:var(--card); position:sticky; top:0; }
   .table-wrap { overflow-x:auto; }
-  .table-scroll { max-height:340px; overflow-y:auto; overflow-x:auto; margin-top:10px; }
+  .table-scroll { max-height:340px; overflow-y:auto; overflow-x:auto; margin-top:12px; }
   .toolbar { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; margin-bottom:12px; }
   .actions { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
   select, .btn { background:#0f172a; color:var(--text); border:1px solid #475569; border-radius:8px; padding:6px 10px; font-size:0.84rem; cursor:pointer; text-decoration:none; }
   .btn:hover, select:hover { border-color:var(--accent); color:var(--accent); }
-  .mini-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:8px; margin-bottom:12px; }
+  .mini-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(135px,1fr)); gap:8px; margin-bottom:12px; }
   .mini-kpi { background:#0f172a; border:1px solid #334155; border-radius:8px; padding:8px 10px; }
   .mini-kpi .kpi-val { font-size:1.1rem; }
+  .zone-legend { display:flex; flex-wrap:wrap; gap:10px; font-size:0.78rem; color:var(--muted); margin:6px 0 8px; }
+  .zone-pill { display:inline-flex; align-items:center; gap:6px; padding:2px 8px; border-radius:999px; border:1px solid #334155; background:#0f172a; }
+  .dot { width:9px; height:9px; border-radius:50%; display:inline-block; }
+  .badge { display:inline-block; padding:2px 7px; border-radius:6px; font-weight:600; font-size:0.8rem; }
+  .b-ok { background:rgba(34,197,94,0.15); color:#86efac; }
+  .b-warn { background:rgba(245,158,11,0.18); color:#fcd34d; }
+  .b-orange { background:rgba(249,115,22,0.22); color:#fdba74; }
+  .b-danger { background:rgba(239,68,68,0.24); color:#fca5a5; }
   a { color:var(--accent); text-decoration:none; }
   .note { color:var(--muted); font-size:0.8rem; margin-top:8px; }
   footer { margin-top:20px; color:var(--muted); font-size:0.78rem; text-align:center; }
@@ -795,7 +923,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
   <section id="alertsBox"></section>
 
-  <h2 style="margin-top:14px;">Rilevazione Live — Sainlogic SA6 Plus (Terrazzo P1, IVARES55)</h2>
+  <h2 style="margin-top:14px;" id="liveTitle">Rilevazione Live — Sainlogic SA6 Plus (Terrazzo P1, IVARES55)</h2>
   <section class="grid" id="liveKpis"></section>
 
   <section class="chart-box">
@@ -824,7 +952,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
   <section class="card">
     <div class="toolbar">
-      <h2 style="margin:0;">Archivio Storico Giornaliero — IVARES55 (Permanente)</h2>
+      <h2 style="margin:0;">Archivio Storico Giornaliero — IVARES55 &amp; Raffiche Tetto (Permanente)</h2>
       <div class="actions">
         <select id="monthFilter" aria-label="Filtra mese"></select>
         <a class="btn" href="storico_giornaliero.csv" download>⬇ CSV Giornaliero</a>
@@ -832,19 +960,31 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       </div>
     </div>
     <div class="mini-grid" id="historyKpis"></div>
+
+    <h3>Temperature &amp; Precipitazioni Giornaliere (IVARES55)</h3>
     <canvas id="historyChart"></canvas>
+
+    <h3>Storico Raffiche di Vento (km/h) — Zone di Allarme Piano Tetto (NTC 2018 Zona 7)</h3>
+    <div class="zone-legend">
+      <span class="zone-pill"><span class="dot" style="background:#f59e0b;"></span><strong>55–80 km/h</strong> Attenzione (stop lavori tetto)</span>
+      <span class="zone-pill"><span class="dot" style="background:#f97316;"></span><strong>80–100 km/h</strong> Allerta tetto (suzione bordi/colmo &gt; peso tegole)</span>
+      <span class="zone-pill"><span class="dot" style="background:#ef4444;"></span><strong>&gt; 100 km/h</strong> Pericolo elevato / raro (rischio manto senza ganci)</span>
+    </div>
+    <canvas id="historyWindChart"></canvas>
+    <div class="note">Confronto tra raffica max sinottica stimata a 10 m (consenso modelli, archiviata dal 01/01/2027) e raffica reale misurata da IVARES55 sul terrazzo sotto colmo (~35–45% del vento sinottico).</div>
+
     <div class="table-scroll">
       <table>
         <thead>
-          <tr><th>Data</th><th>T Min</th><th>T Max</th><th>T Media</th><th>T Min Notte</th><th>Pioggia</th><th>Raffica Max</th><th>Pressione</th><th>Ore</th></tr>
+          <tr><th>Data</th><th>T Min</th><th>T Max</th><th>T Media</th><th>T Min Notte</th><th>Pioggia</th><th>Raffica Cortile</th><th>Raffica Tetto (10m)</th><th>Pressione</th><th>Ore</th></tr>
         </thead>
         <tbody id="historyBody"></tbody>
       </table>
     </div>
-    <div class="note">Ogni giorno archiviato da IVARES55 viene conservato in modo permanente nel database SQLite e nei file CSV scaricabili sopra.</div>
+    <div class="note">Ogni giorno archiviato viene conservato in modo permanente nel database SQLite e nei file CSV scaricabili sopra.</div>
   </section>
 
-  <footer>Aggiornamento automatico ogni 2 h · Dati: Open-Meteo Multi-Model &amp; Weather Underground PWS (IVARES55)</footer>
+  <footer>Aggiornamento automatico · Dati: Open-Meteo Multi-Model &amp; Weather Underground PWS (IVARES55)</footer>
 </div>
 
 <script>
@@ -860,13 +1000,17 @@ DATA.alerts.forEach(a => {
 });
 
 const live = DATA.live;
+if (live && live.is_cached) {
+  document.getElementById("liveTitle").textContent =
+    `Rilevazione Live — Sainlogic SA6 Plus (Cache locale del ${live.obs_time_local}, WU temporaneamente non raggiungibile)`;
+}
 const kpis = live ? [
   ["Temperatura", live.temp_c != null ? live.temp_c.toFixed(1) + " °C" : "n/d"],
   ["Umidità", live.humidity != null ? live.humidity + " %" : "n/d"],
   ["Vento / Raffiche (cortile)", (live.wind_kmh ?? "n/d") + " / " + (live.gust_kmh ?? "n/d") + " km/h"],
   ["Pioggia 24 h (rolling)", live.precip_total != null ? live.precip_total.toFixed(1) + " mm" : "n/d"],
   ["Pressione", live.pressure_hpa != null ? live.pressure_hpa.toFixed(1) + " hPa" : "n/d"],
-] : [["Stazione IVARES55", "API Key assente o offline"]];
+] : [["Stazione IVARES55", "Offline da oltre 3 h o API Key assente"]];
 
 const kpiEl = document.getElementById("liveKpis");
 kpis.forEach(([label, val]) => {
@@ -950,6 +1094,69 @@ modelKeys.sort((a, b) => (DATA.scores.temp_night[b]?.weight ?? 0) - (DATA.scores
   </tr>`;
 });
 
+// Plugin Chart.js per le fasce colorate di allarme vento sullo sfondo
+const windAlarmZonesPlugin = {
+  id: "windAlarmZones",
+  beforeDatasetsDraw(chart) {
+    const { ctx, chartArea, scales } = chart;
+    const y = scales.y;
+    if (!chartArea || !y) return;
+    const { left, right, top, bottom } = chartArea;
+
+    const zones = [
+      { min: 55, max: 80, fill: "rgba(245, 158, 11, 0.12)", line: "rgba(245, 158, 11, 0.65)", label: "55 km/h · Stop tetto" },
+      { min: 80, max: 100, fill: "rgba(249, 115, 22, 0.16)", line: "rgba(249, 115, 22, 0.75)", label: "80 km/h · Allerta bordi/colmo" },
+      { min: 100, max: Math.max(y.max, 120), fill: "rgba(239, 68, 68, 0.20)", line: "rgba(239, 68, 68, 0.85)", label: "100 km/h · Pericolo manto tegole" }
+    ];
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(left, top, right - left, bottom - top);
+    ctx.clip();
+
+    zones.forEach(z => {
+      const yTop = Math.max(top, y.getPixelForValue(z.max));
+      const yBot = Math.min(bottom, y.getPixelForValue(z.min));
+      if (yBot > yTop) {
+        ctx.fillStyle = z.fill;
+        ctx.fillRect(left, yTop, right - left, yBot - yTop);
+      }
+      const yLine = y.getPixelForValue(z.min);
+      if (yLine >= top && yLine <= bottom) {
+        ctx.strokeStyle = z.line;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(left, yLine);
+        ctx.lineTo(right, yLine);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = z.line;
+        ctx.font = "600 10px -apple-system, BlinkMacSystemFont, sans-serif";
+        ctx.fillText(z.label, left + 6, yLine - 4);
+      }
+    });
+    ctx.restore();
+  }
+};
+
+function gustBadge(val) {
+  if (val == null) return "—";
+  let cls = "b-ok";
+  if (val >= 100) cls = "b-danger";
+  else if (val >= 80) cls = "b-orange";
+  else if (val >= 55) cls = "b-warn";
+  return `<span class="badge ${cls}">${val.toFixed(1)} km/h</span>`;
+}
+
+function synopticBarColor(val) {
+  if (val == null) return "rgba(148,163,184,0.3)";
+  if (val >= 100) return "rgba(239, 68, 68, 0.85)";
+  if (val >= 80) return "rgba(249, 115, 22, 0.85)";
+  if (val >= 55) return "rgba(245, 158, 11, 0.82)";
+  return "rgba(56, 189, 248, 0.65)";
+}
+
 // --- ARCHIVIO STORICO GIORNALIERO ---
 const allHistory = DATA.daily_history || [];
 const monthSelect = document.getElementById("monthFilter");
@@ -959,6 +1166,7 @@ monthSelect.innerHTML = `<option value="ALL">Tutti i giorni (${allHistory.length
   months.map(m => `<option value="${m}">${m}</option>`).join("");
 
 let historyChartInstance = null;
+let historyWindChartInstance = null;
 
 function renderHistory(selectedMonth) {
   const rows = selectedMonth === "ALL"
@@ -968,19 +1176,22 @@ function renderHistory(selectedMonth) {
   const tMins = rows.map(r => r.temp_min).filter(v => v != null);
   const tMaxs = rows.map(r => r.temp_max).filter(v => v != null);
   const rainTot = rows.reduce((acc, r) => acc + (r.precip_sum_mm || 0), 0);
-  const maxGust = rows.map(r => r.gust_max_kmh).filter(v => v != null);
+  const maxCourtGust = rows.map(r => r.gust_max_kmh).filter(v => v != null);
+  const maxSynGust = rows.map(r => r.synoptic_gust_max_kmh).filter(v => v != null);
+  const daysOver80 = rows.filter(r => r.synoptic_gust_max_kmh != null && r.synoptic_gust_max_kmh >= 80).length;
 
   document.getElementById("historyKpis").innerHTML = [
     ["Giorni Archiviati", rows.length],
-    ["T Min Periodo", tMins.length ? Math.min(...tMins).toFixed(1) + " °C" : "—"],
-    ["T Max Periodo", tMaxs.length ? Math.max(...tMaxs).toFixed(1) + " °C" : "—"],
+    ["T Min / Max", (tMins.length ? Math.min(...tMins).toFixed(1) : "—") + " / " + (tMaxs.length ? Math.max(...tMaxs).toFixed(1) : "—") + " °C"],
     ["Pioggia Totale", rainTot.toFixed(1) + " mm"],
-    ["Raffica Max Cortile", maxGust.length ? Math.max(...maxGust).toFixed(1) + " km/h" : "—"]
+    ["Raffica Max Cortile", maxCourtGust.length ? Math.max(...maxCourtGust).toFixed(1) + " km/h" : "—"],
+    ["Raffica Max Tetto (10m)", maxSynGust.length ? Math.max(...maxSynGust).toFixed(1) + " km/h" : "—"],
+    ["Giorni Allerta ≥80 km/h", daysOver80]
   ].map(([lbl, val]) => `<div class="mini-kpi"><div class="kpi-label">${lbl}</div><div class="kpi-val">${val}</div></div>`).join("");
 
   const hBody = document.getElementById("historyBody");
   if (!rows.length) {
-    hBody.innerHTML = `<tr><td colspan="9" style="color:#94a3b8;">Nessun dato archiviato ancora.</td></tr>`;
+    hBody.innerHTML = `<tr><td colspan="10" style="color:#94a3b8;">Nessun dato archiviato ancora.</td></tr>`;
   } else {
     hBody.innerHTML = rows.map(d => `<tr>
       <td><strong>${d.day_local}</strong></td>
@@ -990,6 +1201,7 @@ function renderHistory(selectedMonth) {
       <td>${d.temp_night_min != null ? d.temp_night_min.toFixed(1) + " °C" : "—"}</td>
       <td>${d.precip_sum_mm != null ? d.precip_sum_mm.toFixed(1) + " mm" : "—"}</td>
       <td>${d.gust_max_kmh != null ? d.gust_max_kmh.toFixed(1) + " km/h" : "—"}</td>
+      <td>${gustBadge(d.synoptic_gust_max_kmh)}</td>
       <td>${d.pressure_avg_hpa != null ? d.pressure_avg_hpa.toFixed(1) + " hPa" : "—"}</td>
       <td>${d.hours_count}/24</td>
     </tr>`).join("");
@@ -1017,6 +1229,51 @@ function renderHistory(selectedMonth) {
       }
     }
   });
+
+  if (historyWindChartInstance) historyWindChartInstance.destroy();
+  const synValues = chrono.map(d => d.synoptic_gust_max_kmh);
+  historyWindChartInstance = new Chart(document.getElementById("historyWindChart"), {
+    data: {
+      labels: chrono.map(d => d.day_local.slice(5)),
+      datasets: [
+        {
+          type: "bar",
+          label: "Raffica Max Tetto 10 m (Modelli)",
+          data: synValues,
+          backgroundColor: synValues.map(synopticBarColor),
+          borderRadius: 4,
+          order: 2
+        },
+        {
+          type: "line",
+          label: "Raffica Max Cortile (IVARES55)",
+          data: chrono.map(d => d.gust_max_kmh),
+          borderColor: "#e2e8f0",
+          backgroundColor: "#e2e8f0",
+          borderWidth: 2,
+          pointRadius: 3,
+          tension: 0.2,
+          order: 1
+        }
+      ]
+    },
+    options: {
+      responsive: true,
+      interaction: { mode: "index", intersect: false },
+      plugins: { legend: { labels: { color: "#cbd5e1", boxWidth: 12 } } },
+      scales: {
+        x: { ticks: { color: "#94a3b8", maxTicksLimit: 15 }, grid: { color: "#1e293b" } },
+        y: {
+          min: 0,
+          suggestedMax: 115,
+          title: { display: true, text: "km/h", color: "#94a3b8" },
+          ticks: { color: "#94a3b8", stepSize: 20 },
+          grid: { color: "#334155" }
+        }
+      }
+    },
+    plugins: [windAlarmZonesPlugin]
+  });
 }
 
 monthSelect.addEventListener("change", e => renderHistory(e.target.value));
@@ -1035,12 +1292,14 @@ def main() -> None:
     init_db(conn)
     prune_old_forecasts(conn)
 
-    live = fetch_wu_current()
     n_obs = ingest_wu_hourly_7day(conn)
+    live = fetch_wu_current(conn)
+    latest_models, forecast_meta = fetch_open_meteo_models(conn)
+
+    # Aggiorna archivio giornaliero DOPO aver salvato sia observations sia forecasts
     daily_history = update_daily_archive(conn)
     export_csv_archives(conn, daily_history)
 
-    latest_models, forecast_meta = fetch_open_meteo_models(conn)
     scores = compute_model_scores(conn)
     consensus = build_consensus(latest_models, scores, horizon_hours=72)
     alerts = compute_alerts(consensus, live, forecast_meta)
